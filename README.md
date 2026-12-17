@@ -20,6 +20,7 @@ there are. ringlink is that machinery.
 | M1 | Transport: rendezvous, TCP mesh, framed non-blocking messaging, emulated cluster | done |
 | M2 | Ring all-reduce, all-gather, reduce-scatter, broadcast, barrier | |
 | M3 | Pipelining, recursive doubling, cost-model algorithm selection | |
+| M3b | Profile-driven optimization, head-to-head vs Gloo at 1 and 10 Gbit/s | |
 | M4 | PyTorch backend, DDP training vs Gloo | |
 | M5 | Async progress, communication/computation overlap | |
 | M6 | Failure detection, slow and lossy links | |
