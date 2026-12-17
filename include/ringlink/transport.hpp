@@ -1,0 +1,65 @@
+// Point-to-point transport: rendezvous, a full TCP mesh, and framed
+// non-blocking messaging driven by epoll.
+#pragma once
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace ringlink {
+
+// Every failure (timeout, peer closed, protocol mismatch) surfaces as this.
+struct Error : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+struct Options {
+  int rank = 0;
+  int world = 1;
+  std::string master_addr = "127.0.0.1";
+  uint16_t master_port = 29500;
+  uint64_t job_id = 0;  // ranks from different jobs refuse to connect
+  std::chrono::milliseconds timeout{30000};
+
+  // Reads RANK, WORLD_SIZE, MASTER_ADDR, MASTER_PORT (same names as
+  // torchrun) plus RINGLINK_JOB_ID and RINGLINK_TIMEOUT_MS.
+  static Options from_env();
+};
+
+class Transport {
+ public:
+  explicit Transport(const Options& opts);
+  ~Transport();
+  Transport(const Transport&) = delete;
+  Transport& operator=(const Transport&) = delete;
+
+  int rank() const { return rank_; }
+  int world() const { return world_; }
+
+  void send(int peer, uint32_t tag, const void* buf, size_t len);
+  void recv(int peer, uint32_t tag, void* buf, size_t len);
+
+  // Send to `to` while receiving from `from`, progressing both at once.
+  // This is the step of every ring algorithm: if each rank did a blocking
+  // send and then a recv, large messages would fill the socket buffers and
+  // every rank would wait on its neighbour forever. Pass -1 to skip a side.
+  // The received frame must carry `rtag` and exactly `rlen` bytes.
+  void sendrecv(int to, uint32_t stag, const void* sbuf, size_t slen,
+                int from, uint32_t rtag, void* rbuf, size_t rlen);
+
+ private:
+  void connect_mesh(const Options& opts);
+  void arm(int peer, uint32_t events);
+
+  int rank_;
+  int world_;
+  std::chrono::milliseconds timeout_;
+  int epoll_fd_ = -1;
+  std::vector<int> fds_;         // fds_[peer], -1 for self
+  std::vector<uint32_t> armed_;  // epoll interest currently set per peer
+};
+
+}  // namespace ringlink

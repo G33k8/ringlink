@@ -1,0 +1,7 @@
+build*/
+.superpowers/
+__pycache__/
+*.csv
+research_notes/
+reports/
+Collective communication library project plan.md
