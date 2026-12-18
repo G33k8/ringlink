@@ -403,9 +403,11 @@ void Transport::sendrecv(int to, uint32_t stag, const void* sbuf, size_t slen,
           got += static_cast<size_t>(n);
           progressed = true;
           if (got == sizeof rhdr && (rhdr.tag != rtag || rhdr.len != rlen)) {
-            fail("frame mismatch from rank " + std::to_string(from) + ": got tag " +
-                 std::to_string(rhdr.tag) + " len " + std::to_string(rhdr.len) + ", expected tag " +
-                 std::to_string(rtag) + " len " + std::to_string(rlen));
+            throw MismatchError(
+                "ringlink: frame mismatch from rank " + std::to_string(from) + ": got tag " +
+                    std::to_string(rhdr.tag) + " len " + std::to_string(rhdr.len) +
+                    ", expected tag " + std::to_string(rtag) + " len " + std::to_string(rlen),
+                from, rhdr.tag, rhdr.len, rtag, rlen);
           }
           if (got == recv_total) receiving = false;
         } else if (n == 0) {

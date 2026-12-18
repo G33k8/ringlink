@@ -16,6 +16,20 @@ struct Error : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// A frame arrived with a different tag or length than the receiver
+// expected: the two ranks are not running the same operation.
+struct MismatchError : Error {
+  MismatchError(const std::string& what, int peer, uint32_t got_tag, uint64_t got_len,
+                uint32_t want_tag, uint64_t want_len)
+      : Error(what), peer(peer), got_tag(got_tag), got_len(got_len), want_tag(want_tag),
+        want_len(want_len) {}
+  int peer;
+  uint32_t got_tag;
+  uint64_t got_len;
+  uint32_t want_tag;
+  uint64_t want_len;
+};
+
 struct Options {
   int rank = 0;
   int world = 1;
