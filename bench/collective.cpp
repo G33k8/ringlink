@@ -1,0 +1,75 @@
+// Collective benchmark in the nccl-tests convention.
+//   algbw = bytes / time
+//   busbw = algbw * factor, where factor is the fraction of the data each
+//           rank must move over its link: 2(p-1)/p for allreduce,
+//           (p-1)/p for allgather and reduce_scatter, 1 for broadcast.
+// busbw is comparable to the link's bandwidth for every op and world size,
+// so "busbw / link rate" is the percentage of the theoretical limit.
+//
+// Each iteration's time is the slowest rank's (a collective is done when
+// its last rank is), reported as median with p5/p95 spread.
+//
+// Usage: ringlink_collective [op] [max_bytes] [csv_path]
+//   op: allreduce (default) | allgather | reduce_scatter | broadcast
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#include "ringlink/comm.hpp"
+
+using namespace ringlink;
+using Clock = std::chrono::steady_clock;
+
+int main(int argc, char** argv) {
+  std::string op = argc > 1 ? argv[1] : "allreduce";
+  size_t max_bytes = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : (64u << 20);
+  FILE* csv = argc > 3 ? std::fopen(argv[3], "w") : nullptr;
+
+  Communicator c(Options::from_env());
+  int p = c.world();
+  double factor = op == "allreduce" ? 2.0 * (p - 1) / p
+                  : op == "broadcast" ? 1.0
+                                      : static_cast<double>(p - 1) / p;
+  std::vector<float> buf(max_bytes / 4), out(max_bytes / 4);
+
+  if (c.rank() == 0) {
+    std::printf("# %s, %d ranks\n%12s %10s %10s %10s %10s %10s\n", op.c_str(), p, "bytes", "median_us",
+                "p5_us", "p95_us", "algbw_GBs", "busbw_GBs");
+    if (csv) std::fprintf(csv, "op,ranks,bytes,median_us,p5_us,p95_us,algbw_GBs,busbw_GBs\n");
+  }
+
+  for (size_t bytes = 1024; bytes <= max_bytes; bytes *= 4) {
+    size_t count = bytes / 4;
+    // bytes is the full buffer each rank ends with; per-rank input slices
+    // for allgather / reduce_scatter are bytes / p.
+    size_t slice = count / static_cast<size_t>(p);
+    int iters = static_cast<int>(std::clamp<size_t>((512u << 20) / bytes, 5, 200));
+    std::vector<double> times;
+    for (int i = -2; i < iters; ++i) {
+      c.barrier();
+      auto start = Clock::now();
+      if (op == "allreduce") c.allreduce(buf.data(), count, DataType::f32, ReduceOp::sum);
+      else if (op == "allgather") c.allgather(buf.data(), out.data(), slice, DataType::f32);
+      else if (op == "reduce_scatter") c.reduce_scatter(buf.data(), out.data(), slice, DataType::f32, ReduceOp::sum);
+      else if (op == "broadcast") c.broadcast(buf.data(), count, DataType::f32, 0);
+      else { std::fprintf(stderr, "unknown op %s\n", op.c_str()); return 2; }
+      if (i >= 0) times.push_back(std::chrono::duration<double, std::micro>(Clock::now() - start).count());
+    }
+    c.allreduce(times.data(), times.size(), DataType::f64, ReduceOp::max);
+    std::sort(times.begin(), times.end());
+    auto pct = [&](double q) { return times[static_cast<size_t>(q * (times.size() - 1))]; };
+    double med = pct(0.5), algbw = bytes / med / 1e3, busbw = algbw * factor;
+    if (c.rank() == 0) {
+      std::printf("%12zu %10.1f %10.1f %10.1f %10.4f %10.4f\n", bytes, med, pct(0.05), pct(0.95), algbw, busbw);
+      if (csv) {
+        std::fprintf(csv, "%s,%d,%zu,%.1f,%.1f,%.1f,%.5f,%.5f\n", op.c_str(), p, bytes, med, pct(0.05),
+                     pct(0.95), algbw, busbw);
+      }
+    }
+  }
+  if (csv) std::fclose(csv);
+  return 0;
+}
