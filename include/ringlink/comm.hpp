@@ -32,9 +32,25 @@ struct Record {
   enum State : uint8_t { running, done, failed } state;
 };
 
+// The alpha-beta-gamma cost model (Hockney; Thakur, Rabenseifner & Gropp
+// 2005). Sending n bytes costs alpha + n*beta; reducing n bytes costs
+// n*gamma. All in seconds.
+struct CostModel {
+  double alpha = 0;  // per-message latency
+  double beta = 0;   // per byte on the wire (1/bandwidth)
+  double gamma = 0;  // per byte of local reduction
+
+  // Predicted all-reduce time of n bytes on p ranks.
+  double ring(size_t n, int p) const;
+  double recursive_doubling(size_t n, int p) const;
+};
+
+const char* to_string(Algorithm a);
+
 class Communicator {
  public:
   explicit Communicator(const Options& opts);
+  ~Communicator();
 
   int rank() const { return t_.rank(); }
   int world() const { return t_.world(); }
@@ -53,6 +69,10 @@ class Communicator {
   // Most recent collectives, oldest first.
   std::vector<Record> history() const;
 
+  // The algorithm allreduce would use for `bytes`, and the model behind it.
+  Algorithm choose(size_t bytes) const;
+  const CostModel& model() const { return model_; }
+
  private:
   // Runs body() as collective #seq, recording it; on failure marks the
   // communicator broken, dumps the history and rethrows with context.
@@ -63,6 +83,17 @@ class Communicator {
 
   void ring_reduce_scatter(char* buf, const std::vector<size_t>& bounds, DataType dt, ReduceOp op, uint32_t tag);
   void ring_allgather(char* buf, const std::vector<size_t>& bounds, size_t esize, uint32_t tag);
+  void rd_allreduce(char* buf, size_t count, DataType dt, ReduceOp op, uint32_t tag);
+  void calibrate();
+
+  // Tracing: complete events for chrome://tracing / ui.perfetto.dev.
+  struct Span {
+    const char* name;
+    int64_t start_us;
+    int64_t dur_us;
+  };
+  int64_t now_us() const;
+  void trace(const char* name, int64_t start_us);
 
   Transport t_;
   uint32_t seq_ = 0;
@@ -70,6 +101,11 @@ class Communicator {
   std::vector<char> scratch_;
   std::array<Record, 64> records_{};
   size_t recorded_ = 0;
+  Algorithm algorithm_;
+  size_t segment_bytes_;
+  CostModel model_;
+  std::string trace_path_;
+  std::vector<Span> spans_;
 };
 
 }  // namespace ringlink

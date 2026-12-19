@@ -1,6 +1,8 @@
 #include "ringlink/comm.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <type_traits>
@@ -81,7 +83,133 @@ void reduce_into(void* dst, const void* src, size_t count, DataType dt, ReduceOp
   }
 }
 
-Communicator::Communicator(const Options& opts) : t_(opts) {}
+const char* to_string(Algorithm a) {
+  switch (a) {
+    case Algorithm::automatic: return "auto";
+    case Algorithm::ring: return "ring";
+    case Algorithm::recursive_doubling: return "rd";
+  }
+  return "?";
+}
+
+// Ring: 2(p-1) steps, each moving n/p bytes; (p-1) of them reduce n/p bytes.
+// Bandwidth-optimal (2(p-1)/p * n bytes sent) but latency grows with p.
+double CostModel::ring(size_t n, int p) const {
+  if (p == 1) return 0;
+  double f = static_cast<double>(p - 1) / p;
+  return 2 * (p - 1) * alpha + 2 * f * n * beta + f * n * gamma;
+}
+
+// Recursive doubling: log2(p) steps, each exchanging and reducing all n
+// bytes. Few steps, so best when alpha dominates; sends n*log2(p) bytes, so
+// worst when beta does. A non-power-of-two world pays one extra fold step
+// before and one copy step after (MPICH's scheme).
+double CostModel::recursive_doubling(size_t n, int p) const {
+  if (p == 1) return 0;
+  int p2 = 1, steps = 0;
+  while (p2 * 2 <= p) {
+    p2 *= 2;
+    ++steps;
+  }
+  double t = steps * (alpha + n * beta + n * gamma);
+  if (p2 != p) t += 2 * (alpha + n * beta) + n * gamma;
+  return t;
+}
+
+Communicator::Communicator(const Options& opts)
+    : t_(opts), algorithm_(opts.algorithm), segment_bytes_(opts.segment_bytes), trace_path_(opts.trace_path) {
+  // Calibrate even when the algorithm is forced, so benchmarks can print
+  // the model's prediction next to the measurement.
+  if (world() > 1) calibrate();
+}
+
+Communicator::~Communicator() {
+  if (trace_path_.empty()) return;
+  std::string path = trace_path_ + ".rank" + std::to_string(rank()) + ".json";
+  FILE* f = std::fopen(path.c_str(), "w");
+  if (!f) return;
+  std::fprintf(f, "{\"traceEvents\":[\n");
+  for (size_t i = 0; i < spans_.size(); ++i) {
+    std::fprintf(f, "%s{\"name\":\"%s\",\"ph\":\"X\",\"ts\":%lld,\"dur\":%lld,\"pid\":%d,\"tid\":0}\n",
+                 i ? "," : "", spans_[i].name, static_cast<long long>(spans_[i].start_us),
+                 static_cast<long long>(spans_[i].dur_us), rank());
+  }
+  std::fprintf(f, "]}\n");
+  std::fclose(f);
+}
+
+// CLOCK_MONOTONIC is shared by every process on a host, so traces from all
+// containers of the emulated cluster line up on one timeline.
+int64_t Communicator::now_us() const {
+  return std::chrono::duration_cast<std::chrono::microseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+void Communicator::trace(const char* name, int64_t start_us) {
+  if (!trace_path_.empty()) spans_.push_back({name, start_us, now_us() - start_us});
+}
+
+// Measures alpha and beta by ping-pong between rank pairs (0,1), (2,3), ...
+// and gamma with a local reduction, then takes the max across ranks so
+// every rank holds the same model and therefore always picks the same
+// algorithm. Uses tag 0, which no collective ever produces, and does not
+// count as a collective in the flight recorder.
+//
+// Ping-pong, not a ring exchange: in a loop of ring exchanges the ranks
+// settle into a pipeline where each message has already arrived when it is
+// asked for, so the loop times the pipeline, not the latency. (The first
+// version did exactly that and measured alpha = 10 us on a 117 us link.)
+void Communicator::calibrate() {
+  int p = world(), r = rank();
+  int partner = r ^ 1;
+  bool paired = partner < p;  // with odd p the last rank sits out
+  auto one_way = [&](size_t bytes, int reps) {
+    if (!paired) return 0.0;
+    std::vector<char> buf(bytes);
+    std::vector<double> ts;
+    for (int i = -2; i < reps; ++i) {
+      auto start = std::chrono::steady_clock::now();
+      if (r < partner) {
+        t_.send(partner, 0, buf.data(), bytes);
+        t_.recv(partner, 0, buf.data(), bytes);
+      } else {
+        t_.recv(partner, 0, buf.data(), bytes);
+        t_.send(partner, 0, buf.data(), bytes);
+      }
+      if (i >= 0) ts.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() / 2);
+    }
+    std::nth_element(ts.begin(), ts.begin() + ts.size() / 2, ts.end());
+    return ts[ts.size() / 2];
+  };
+  const size_t big = 1 << 20;
+  double alpha = one_way(8, 20);
+  double beta = paired ? std::max(1e-13, (one_way(big, 4) - alpha) / big) : 0.0;
+
+  std::vector<float> a(big / 4, 1.f), b(big / 4, 2.f);
+  std::vector<double> ts;
+  for (int i = 0; i < 5; ++i) {
+    auto start = std::chrono::steady_clock::now();
+    reduce_into(a.data(), b.data(), a.size(), DataType::f32, ReduceOp::sum);
+    ts.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+  }
+  std::sort(ts.begin(), ts.end());
+  double gamma = ts[2] / big;
+
+  double params[3] = {alpha, beta, gamma};
+  std::vector<size_t> bounds(p + 1);
+  for (int i = 0; i <= p; ++i) bounds[i] = 3 * i / p;
+  ring_reduce_scatter(reinterpret_cast<char*>(params), bounds, DataType::f64, ReduceOp::max, 0);
+  ring_allgather(reinterpret_cast<char*>(params), bounds, 8, 0);
+  model_ = {params[0], params[1], params[2]};
+}
+
+Algorithm Communicator::choose(size_t bytes) const {
+  if (algorithm_ != Algorithm::automatic) return algorithm_;
+  int p = world();
+  return model_.recursive_doubling(bytes, p) < model_.ring(bytes, p) ? Algorithm::recursive_doubling
+                                                                       : Algorithm::ring;
+}
 
 // Every frame of a collective carries (sequence number, operation, dtype),
 // and the receiver checks it. Two ranks that disagree on what they are
@@ -98,7 +226,9 @@ void Communicator::run(Collective op, DataType dt, size_t count, F&& body) {
   Record& rec = records_[recorded_++ % records_.size()];
   rec = {seq, op, dt, count, Record::running};
   try {
+    int64_t start = now_us();
     body(make_tag(seq, op, dt));
+    trace(to_string(op), start);
     rec.state = Record::done;
   } catch (const MismatchError& e) {
     rec.state = Record::failed;
@@ -148,15 +278,36 @@ void Communicator::ring_reduce_scatter(char* buf, const std::vector<size_t>& bou
   int p = world(), r = rank();
   size_t es = dtype_size(dt);
   int right = (r + 1) % p, left = (r + p - 1) % p;
-  size_t max_chunk = 0;
-  for (int i = 0; i < p; ++i) max_chunk = std::max(max_chunk, bounds[i + 1] - bounds[i]);
-  scratch_.resize(max_chunk * es);
+  // Pipelining: each chunk moves in segments. While this rank adds segment
+  // j, the kernel keeps sending what it queued and receiving segment j+1
+  // into the socket buffer, so the link is not idle during the reduction,
+  // and the segment being added is still in cache.
+  size_t seg = std::max<size_t>(1, segment_bytes_ / es);
+  scratch_.resize(seg * es);
+  auto segments = [&](size_t n) { return std::max<size_t>(1, (n + seg - 1) / seg); };
   for (int s = 0; s < p - 1; ++s) {
     int si = ((r - s - 1) % p + p) % p;
     int ri = ((r - s - 2) % p + p) % p;
     size_t sn = bounds[si + 1] - bounds[si], rn = bounds[ri + 1] - bounds[ri];
-    t_.sendrecv(right, tag, buf + bounds[si] * es, sn * es, left, tag, scratch_.data(), rn * es);
-    reduce_into(buf + bounds[ri] * es, scratch_.data(), rn, dt, op);
+    char* sp = buf + bounds[si] * es;
+    char* rp = buf + bounds[ri] * es;
+    // At least one (possibly empty) frame per step, so even an all-empty
+    // ring still synchronises its ranks (barrier relies on this).
+    size_t ns = segments(sn), nr = segments(rn);
+    for (size_t j = 0; j < std::max(ns, nr); ++j) {
+      bool sending = j < ns, receiving = j < nr;
+      size_t slen = sending ? std::min(seg, sn - std::min(sn, j * seg)) : 0;
+      size_t rlen = receiving ? std::min(seg, rn - std::min(rn, j * seg)) : 0;
+      int64_t start = now_us();
+      t_.sendrecv(sending ? right : -1, tag, sending ? sp + j * seg * es : nullptr, slen * es,
+                  receiving ? left : -1, tag, scratch_.data(), rlen * es);
+      trace("sendrecv", start);
+      if (receiving) {
+        start = now_us();
+        reduce_into(rp + j * seg * es, scratch_.data(), rlen, dt, op);
+        trace("reduce", start);
+      }
+    }
   }
 }
 
@@ -168,8 +319,55 @@ void Communicator::ring_allgather(char* buf, const std::vector<size_t>& bounds, 
   for (int s = 0; s < p - 1; ++s) {
     int si = ((r - s) % p + p) % p;
     int ri = ((r - s - 1) % p + p) % p;
+    int64_t start = now_us();
     t_.sendrecv(right, tag, buf + bounds[si] * es, (bounds[si + 1] - bounds[si]) * es, left, tag,
                 buf + bounds[ri] * es, (bounds[ri + 1] - bounds[ri]) * es);
+    trace("sendrecv", start);
+  }
+}
+
+// Recursive doubling: in step k every rank swaps its whole buffer with the
+// rank whose id differs in bit k and reduces, so after log2(p) steps all
+// hold the total. Both partners compute op(a, b) and op(b, a), which are
+// bitwise equal for sum/max/min, so ranks still agree to the bit.
+//
+// Non-power-of-two p (MPICH's scheme): with p2 the largest power of two
+// <= p and rem = p - p2, the first 2*rem ranks pair up; each even one hands
+// its data to the odd one and sits out, leaving p2 ranks for the doubling;
+// the odd ones then hand the result back.
+void Communicator::rd_allreduce(char* buf, size_t count, DataType dt, ReduceOp op, uint32_t tag) {
+  int p = world(), r = rank();
+  size_t bytes = count * dtype_size(dt);
+  scratch_.resize(bytes);
+  int p2 = 1;
+  while (p2 * 2 <= p) p2 *= 2;
+  int rem = p - p2;
+  int vr;  // rank among the p2 doubling participants, -1 if sitting out
+  if (r < 2 * rem) {
+    if (r % 2 == 0) {
+      t_.send(r + 1, tag, buf, bytes);
+      vr = -1;
+    } else {
+      t_.recv(r - 1, tag, scratch_.data(), bytes);
+      reduce_into(buf, scratch_.data(), count, dt, op);
+      vr = r / 2;
+    }
+  } else {
+    vr = r - rem;
+  }
+  if (vr >= 0) {
+    for (int mask = 1; mask < p2; mask <<= 1) {
+      int vpeer = vr ^ mask;
+      int peer = vpeer < rem ? vpeer * 2 + 1 : vpeer + rem;
+      int64_t start = now_us();
+      t_.sendrecv(peer, tag, buf, bytes, peer, tag, scratch_.data(), bytes);
+      trace("sendrecv", start);
+      reduce_into(buf, scratch_.data(), count, dt, op);
+    }
+  }
+  if (r < 2 * rem) {
+    if (r % 2 == 1) t_.send(r - 1, tag, buf, bytes);
+    else t_.recv(r + 1, tag, buf, bytes);
   }
 }
 
@@ -177,12 +375,19 @@ void Communicator::allreduce(void* data, size_t count, DataType dt, ReduceOp op)
   run(Collective::allreduce, dt, count, [&](uint32_t tag) {
     int p = world();
     if (p == 1) return;
+    char* buf = static_cast<char*>(data);
+    int64_t start = now_us();
+    if (choose(count * dtype_size(dt)) == Algorithm::recursive_doubling) {
+      rd_allreduce(buf, count, dt, op, tag);
+      trace("rd", start);
+      return;
+    }
     // Counts need not divide evenly: chunk i is [count*i/p, count*(i+1)/p).
     std::vector<size_t> bounds(p + 1);
     for (int i = 0; i <= p; ++i) bounds[i] = count * i / p;
-    char* buf = static_cast<char*>(data);
     ring_reduce_scatter(buf, bounds, dt, op, tag);
     ring_allgather(buf, bounds, dtype_size(dt), tag);
+    trace("ring", start);
   });
 }
 

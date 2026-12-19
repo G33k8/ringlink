@@ -209,6 +209,15 @@ Options Options::from_env() {
   o.master_port = static_cast<uint16_t>(env_long("MASTER_PORT", 29500));
   o.job_id = static_cast<uint64_t>(env_long("RINGLINK_JOB_ID", 0));
   o.timeout = std::chrono::milliseconds(env_long("RINGLINK_TIMEOUT_MS", 30000));
+  if (const char* a = std::getenv("RINGLINK_ALGO")) {
+    std::string algo = a;
+    if (algo == "ring") o.algorithm = Algorithm::ring;
+    else if (algo == "rd") o.algorithm = Algorithm::recursive_doubling;
+    else if (algo != "auto") fail("RINGLINK_ALGO must be auto, ring or rd, not " + algo);
+  }
+  o.segment_bytes = static_cast<size_t>(env_long("RINGLINK_SEGMENT_BYTES", static_cast<long>(o.segment_bytes)));
+  if (o.segment_bytes == 0) fail("RINGLINK_SEGMENT_BYTES must be positive");
+  if (const char* t = std::getenv("RINGLINK_TRACE")) o.trace_path = t;
   return o;
 }
 

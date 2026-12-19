@@ -30,6 +30,10 @@ struct MismatchError : Error {
   uint64_t want_len;
 };
 
+// Which all-reduce algorithm to run. automatic picks per call from a cost
+// model calibrated at startup.
+enum class Algorithm { automatic, ring, recursive_doubling };
+
 struct Options {
   int rank = 0;
   int world = 1;
@@ -37,9 +41,13 @@ struct Options {
   uint16_t master_port = 29500;
   uint64_t job_id = 0;  // ranks from different jobs refuse to connect
   std::chrono::milliseconds timeout{30000};
+  Algorithm algorithm = Algorithm::automatic;
+  size_t segment_bytes = 256 << 10;  // ring pipelining granularity
+  std::string trace_path;            // non-empty: write a Chrome/Perfetto trace
 
   // Reads RANK, WORLD_SIZE, MASTER_ADDR, MASTER_PORT (same names as
-  // torchrun) plus RINGLINK_JOB_ID and RINGLINK_TIMEOUT_MS.
+  // torchrun) plus RINGLINK_JOB_ID, RINGLINK_TIMEOUT_MS, RINGLINK_ALGO
+  // (auto|ring|rd), RINGLINK_SEGMENT_BYTES and RINGLINK_TRACE.
   static Options from_env();
 };
 
