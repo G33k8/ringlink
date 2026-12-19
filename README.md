@@ -19,7 +19,7 @@ there are. ringlink is that machinery.
 | --- | --- | --- |
 | M1 | Transport: rendezvous, TCP mesh, framed non-blocking messaging, emulated cluster | done |
 | M2 | Ring all-reduce, all-gather, reduce-scatter, broadcast, barrier | done |
-| M3 | Pipelining, recursive doubling, cost-model algorithm selection | |
+| M3 | Pipelining, recursive doubling, cost-model algorithm selection | done |
 | M3b | Profile-driven optimization, head-to-head vs Gloo at 1 and 10 Gbit/s | |
 | M4 | PyTorch backend, DDP training vs Gloo | |
 | M5 | Async progress, communication/computation overlap | |
@@ -70,6 +70,9 @@ naming the peer, never a hang.
 | `sendmsg` with two iovecs | Copy header + payload into one buffer | Header and payload leave in one syscall with no extra copy. |
 | `TCP_NODELAY` | Nagle on | Nagle holds small frames waiting for an ACK and adds milliseconds to small collectives. |
 | Kernel socket-buffer autotuning | Fixed `SO_SNDBUF` | Setting the size disables autotuning; revisit if measurements show buffer-limited throughput. |
+| Pick the algorithm from a calibrated cost model | Fixed size thresholds (Open MPI's default) | Thresholds tuned on one network are wrong on another; the model adapts and its predictions can be checked against measurements. |
+| Agree on the model by all-reduce (max) | Each rank uses its own measurement | Different measurements could make ranks choose different algorithms for the same call. |
+| Calibrate by pairwise ping-pong | Ring neighbour exchange | The ring loop pipelines and measured 10 µs on a 113 µs link. |
 | Trusted-network threat model | TLS, peer auth | Same as NCCL and Gloo: training clusters run on a private network. Messages are still validated. |
 
 ## Collectives (M2)
@@ -132,6 +135,84 @@ silently continuing could mix data from different collectives.
 **Integer overflow.** Integer sums wrap (two's complement), as in NCCL and
 PyTorch, computed as unsigned so they are defined behaviour. UBSan caught
 the original signed-overflow version.
+
+## Choosing the algorithm (M3)
+
+Ring is bandwidth-optimal but needs 2(p-1) sequential steps, so for small
+messages it is all latency. **Recursive doubling** needs only log₂p steps:
+in step k every rank swaps its whole buffer with the rank whose id differs
+in bit k, and adds. It sends more bytes (n·log₂p instead of 2n(p-1)/p), so
+it loses once the message is big. Neither wins everywhere, so ringlink
+picks per call.
+
+**Cost model.** Sending n bytes costs α + nβ, reducing them nγ (Hockney's
+model, as used for MPICH's algorithm selection by Thakur, Rabenseifner &
+Gropp, 2005):
+
+| | latency | bandwidth | reduction |
+| --- | --- | --- | --- |
+| ring | 2(p-1)·α | 2·(p-1)/p · nβ | (p-1)/p · nγ |
+| recursive doubling | log₂p · α | log₂p · nβ | log₂p · nγ |
+
+At startup ranks measure α and β by ping-pong in pairs and γ by timing a
+local reduction, then take the maximum across ranks with a tiny
+all-reduce. Every rank therefore holds the same model and makes the same
+choice for the same size, which is required: two ranks running different
+algorithms would deadlock or exchange garbage (the tag check would catch
+it). `RINGLINK_ALGO=ring|rd` overrides the choice.
+
+**Non-power-of-two worlds** (MPICH's scheme). With p₂ the largest power of
+two ≤ p and rem = p − p₂, the first 2·rem ranks pair up: each even one
+hands its data to its odd neighbour and sits out, the remaining p₂ ranks
+run the doubling, and the odd ranks hand the result back. Tests cover
+p = 3, 5, 6 and check that ranks still agree to the bit: partners compute
+a+b and b+a, which IEEE addition makes identical.
+
+**Pipelining.** The ring moves each chunk in segments
+(`RINGLINK_SEGMENT_BYTES`, default 256 KB): while one segment is added, the
+kernel keeps sending the queued one and receiving the next into the socket
+buffer.
+
+**Tracing.** `RINGLINK_TRACE=results/trace` writes a Chrome-trace file per
+rank with a span for every collective, algorithm, `sendrecv` and `reduce`;
+`scripts/merge_traces.py results/trace` merges them into one timeline for
+ui.perfetto.dev. All containers share the host's monotonic clock, so ranks
+line up.
+
+### M3 results
+
+8 ranks, 1 Gbit/s, 100 µs. Calibrated model: **α = 112.6 µs,
+β = 8.54 ns/B (0.117 GB/s), γ = 0.044 ns/B.**
+
+| Size | ring | recursive doubling | auto picks | auto time | model's prediction |
+| --- | --- | --- | --- | --- | --- |
+| 1 KB | 1.98 ms | 0.46 ms | rd | 0.47 ms | 0.36 ms |
+| 4 KB | 1.99 ms | 0.47 ms | rd | 0.49 ms | 0.44 ms |
+| 16 KB | 1.88 ms | 0.49 ms | rd | 0.49 ms | 0.76 ms |
+| 64 KB | 1.87 ms | 1.62 ms | rd | 1.63 ms | 2.02 ms |
+| 256 KB | 3.90 ms | 7.28 ms | ring | 3.88 ms | 5.50 ms |
+| 1 MB | 15.7 ms | 35.7 ms | ring | 15.7 ms | 17.3 ms |
+| 16 MB | 275 ms | 554 ms | ring | 271 ms | 253 ms |
+
+- **Small all-reduces are 4.2× faster** than with ring alone (1.98 → 0.47
+  ms at 1 KB), and auto picks the faster algorithm at every measured size.
+- **The model's crossover is ~116 KB; the measured one lies between 64 KB
+  and 256 KB.** Predictions are within ~25% for small messages and ~10% for
+  large ones.
+- **Calibration bug, found by this table.** The first calibration timed a
+  loop of ring neighbour exchanges and reported α = 10 µs on a 113 µs link:
+  once the loop is running each message has already arrived when it is
+  asked for, so it times the pipeline, not the latency. Auto then switched
+  to ring at 16 KB, where doubling is 4× faster. Pairwise ping-pong fixed
+  it.
+- **Pipelining does nothing at 1 Gbit/s, and the model says why.**
+  Segment sizes from 64 KB to 16 MB (no pipelining) are within run-to-run
+  noise. γ is 0.5% of β, and the trace of 4 MB ring all-reduces shows
+  98.9% of the time in `sendrecv` and 1.1% in `reduce`: there is no
+  computation worth overlapping. It should matter once the link is ~100×
+  faster than memory-bound addition, which M3b tests at 10 Gbit/s.
+- The 16 MB case still varies between runs (271–331 ms for identical
+  settings); M3b investigates.
 
 ## Build and test
 
