@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -38,18 +39,19 @@ std::vector<size_t> counts_for(int world) {
 
 template <typename T>
 void check_allreduce(DataType dt) {
+  for (Algorithm algo : {Algorithm::ring, Algorithm::recursive_doubling})
   for (int world : kWorlds) {
     uint16_t port = free_port();
     rethrow_first(run_world(world, [&](int r) {
-      Communicator c(options(r, world, port));
+      Communicator c(options(r, world, port, 10000, algo));
       for (ReduceOp op : {ReduceOp::sum, ReduceOp::max, ReduceOp::min}) {
         for (size_t n : counts_for(world)) {
           std::vector<T> data(n);
           for (size_t i = 0; i < n; ++i) data[i] = value<T>(r, i);
           c.allreduce(data.data(), n, dt, op);
           for (size_t i = 0; i < n; ++i) {
-            ASSERT_EQ(data[i], reduce_ref<T>(world, i, op))
-                << "world=" << world << " n=" << n << " i=" << i << " op=" << int(op);
+            ASSERT_EQ(data[i], reduce_ref<T>(world, i, op)) << to_string(algo) << " world=" << world
+                                                           << " n=" << n << " i=" << i << " op=" << int(op);
           }
         }
       }
@@ -74,15 +76,21 @@ TEST(Allreduce, IntegerSumWrapsInsteadOfUndefinedBehaviour) {
   }));
 }
 
-TEST(Allreduce, BitwiseIdenticalAcrossRanks) {
+class BitwiseAgreement : public ::testing::TestWithParam<std::tuple<Algorithm, int>> {};
+
+INSTANTIATE_TEST_SUITE_P(Allreduce, BitwiseAgreement,
+                         ::testing::Combine(::testing::Values(Algorithm::ring, Algorithm::recursive_doubling),
+                                            ::testing::Values(5, 6, 8)));
+
+TEST_P(BitwiseAgreement, IdenticalAcrossRanks) {
   // Random floats make the sum order-dependent. Ranks must still agree to
   // the bit, or data-parallel model replicas slowly drift apart.
-  const int world = 5;
+  auto [algo, world] = GetParam();
   const size_t n = 4099;
   uint16_t port = free_port();
   std::vector<std::vector<float>> results(world);
   rethrow_first(run_world(world, [&](int r) {
-    Communicator c(options(r, world, port));
+    Communicator c(options(r, world, port, 10000, algo));
     std::mt19937 rng(r);
     std::uniform_real_distribution<float> dist(-1, 1);
     std::vector<float> data(n);
@@ -214,4 +222,78 @@ TEST(FlightRecorder, KeepsRecentHistoryAndMarksFailure) {
       EXPECT_THROW(c.barrier(), Error);  // broken communicators refuse further work
     }
   });
+}
+
+TEST(Allreduce, ManySmallUnevenSegments) {
+  // 20-byte segments over chunks of 333-334 floats: many segments per step,
+  // a partial last segment, and send/recv chunks of different lengths.
+  const int world = 3;
+  uint16_t port = free_port();
+  rethrow_first(run_world(world, [&](int r) {
+    Options o = options(r, world, port, 10000, Algorithm::ring);
+    o.segment_bytes = 20;
+    Communicator c(o);
+    std::vector<float> data(1000);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = value<float>(r, i);
+    c.allreduce(data.data(), data.size(), DataType::f32, ReduceOp::sum);
+    for (size_t i = 0; i < data.size(); ++i) ASSERT_EQ(data[i], (reduce_ref<float>(world, i, ReduceOp::sum)));
+    c.barrier();
+  }));
+}
+
+TEST(CostModel, LatencyBoundPicksDoublingBandwidthBoundPicksRing) {
+  // Roughly the emulated 1 Gbit/s cluster: 120 us latency, 8 ns/byte.
+  CostModel m{120e-6, 8e-9, 2e-10};
+  EXPECT_LT(m.recursive_doubling(1024, 8), m.ring(1024, 8));
+  EXPECT_LT(m.ring(16 << 20, 8), m.recursive_doubling(16 << 20, 8));
+  // Ring's latency term is 2(p-1) alpha; doubling's is log2(p) alpha.
+  EXPECT_NEAR(m.ring(0, 8), 14 * 120e-6, 1e-12);
+  EXPECT_NEAR(m.recursive_doubling(0, 8), 3 * 120e-6, 1e-12);
+  // Non-power-of-two: 4 doubling steps plus fold and unfold.
+  EXPECT_NEAR(m.recursive_doubling(0, 6), 4 * 120e-6, 1e-12);
+  EXPECT_EQ(m.ring(123, 1), 0);
+}
+
+TEST(CostModel, CalibratedModelIsIdenticalOnEveryRank) {
+  const int world = 4;
+  uint16_t port = free_port();
+  std::vector<CostModel> models(world);
+  std::vector<std::vector<Algorithm>> picks(world);
+  rethrow_first(run_world(world, [&](int r) {
+    Communicator c(options(r, world, port));
+    models[r] = c.model();
+    for (size_t bytes = 1; bytes <= (64u << 20); bytes *= 2) picks[r].push_back(c.choose(bytes));
+  }));
+  EXPECT_GT(models[0].alpha, 0);
+  EXPECT_GT(models[0].beta, 0);
+  for (int r = 1; r < world; ++r) {
+    EXPECT_EQ(models[r].alpha, models[0].alpha);
+    EXPECT_EQ(models[r].beta, models[0].beta);
+    EXPECT_EQ(models[r].gamma, models[0].gamma);
+    EXPECT_EQ(picks[r], picks[0]);  // otherwise ranks would run different algorithms
+  }
+}
+
+TEST(Trace, WritesChromeTraceJson) {
+  std::string prefix = ::testing::TempDir() + "ringlink_trace_test";
+  uint16_t port = free_port();
+  rethrow_first(run_world(2, [&](int r) {
+    Options o = options(r, 2, port, 10000, Algorithm::ring);
+    o.trace_path = prefix;
+    Communicator c(o);
+    std::vector<float> data(1000, 1.f);
+    c.allreduce(data.data(), data.size(), DataType::f32, ReduceOp::sum);
+  }));
+  for (int r = 0; r < 2; ++r) {
+    std::string path = prefix + ".rank" + std::to_string(r) + ".json";
+    FILE* f = std::fopen(path.c_str(), "r");
+    ASSERT_NE(f, nullptr) << path;
+    std::string text(1 << 16, '\0');
+    text.resize(std::fread(text.data(), 1, text.size(), f));
+    std::fclose(f);
+    std::remove(path.c_str());
+    EXPECT_EQ(text.rfind("{\"traceEvents\":[", 0), 0u);
+    EXPECT_NE(text.find("\"name\":\"allreduce\""), std::string::npos);
+    EXPECT_NE(text.find("\"name\":\"reduce\""), std::string::npos);
+  }
 }

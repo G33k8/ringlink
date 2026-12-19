@@ -25,8 +25,10 @@ inline uint16_t free_port() {
   return ntohs(a.sin_port);
 }
 
-inline Options options(int rank, int world, uint16_t port, int timeout_ms = 10000) {
+inline Options options(int rank, int world, uint16_t port, int timeout_ms = 10000,
+                       Algorithm algo = Algorithm::automatic) {
   Options o;
+  o.algorithm = algo;
   o.rank = rank;
   o.world = world;
   o.master_port = port;

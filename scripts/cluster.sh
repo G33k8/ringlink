@@ -7,6 +7,8 @@
 # Each container gets its own CPU core (--cpuset-cpus) so ranks do not
 # steal each other's cycles, and shapes its own link before starting.
 # Rank 0's output is printed; the others go to /tmp/ringlink-rank<r>.log.
+# RINGLINK_* variables are passed through; ./results is mounted for CSVs
+# and traces.
 set -euo pipefail
 N=${1:?node count}; RATE=${2:?rate}; DELAY=${3:?delay}; shift 3
 [ "${1:-}" = "--" ] && shift
@@ -25,10 +27,15 @@ cleanup() { for r in $(seq 0 $((N - 1))); do docker rm -f "rank$r" >/dev/null 2>
 trap cleanup EXIT
 cleanup
 
+# Forward RINGLINK_* settings (algorithm, segment size, trace path...).
+ENVS=()
+while IFS= read -r v; do ENVS+=(-e "$v"); done < <(env | grep '^RINGLINK_' || true)
+mkdir -p results
+
 for r in $(seq $((N - 1)) -1 0); do
   docker run -d --name "rank$r" --hostname "rank$r" --network "$NET" \
-    --cap-add NET_ADMIN --cpuset-cpus "$((r % CORES))" \
-    -e RANK="$r" -e WORLD_SIZE="$N" -e MASTER_ADDR=rank0 -e MASTER_PORT=29500 \
+    --cap-add NET_ADMIN --cpuset-cpus "$((r % CORES))" -v "$PWD/results:/ringlink/results" \
+    -e RANK="$r" -e WORLD_SIZE="$N" -e MASTER_ADDR=rank0 -e MASTER_PORT=29500 "${ENVS[@]}" \
     "$IMAGE" sh -c "scripts/shape.sh $RATE $DELAY && $*" >/dev/null
 done
 

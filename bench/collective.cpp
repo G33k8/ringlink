@@ -36,9 +36,12 @@ int main(int argc, char** argv) {
   std::vector<float> buf(max_bytes / 4), out(max_bytes / 4);
 
   if (c.rank() == 0) {
-    std::printf("# %s, %d ranks\n%12s %10s %10s %10s %10s %10s\n", op.c_str(), p, "bytes", "median_us",
-                "p5_us", "p95_us", "algbw_GBs", "busbw_GBs");
-    if (csv) std::fprintf(csv, "op,ranks,bytes,median_us,p5_us,p95_us,algbw_GBs,busbw_GBs\n");
+    const CostModel& m = c.model();
+    std::printf("# %s, %d ranks; model alpha=%.1fus beta=%.3fns/B gamma=%.3fns/B\n", op.c_str(), p,
+                m.alpha * 1e6, m.beta * 1e9, m.gamma * 1e9);
+    std::printf("%12s %10s %10s %10s %10s %10s %6s %12s\n", "bytes", "median_us", "p5_us", "p95_us",
+                "algbw_GBs", "busbw_GBs", "algo", "predicted_us");
+    if (csv) std::fprintf(csv, "op,ranks,bytes,median_us,p5_us,p95_us,algbw_GBs,busbw_GBs,algo,predicted_us\n");
   }
 
   for (size_t bytes = 1024; bytes <= max_bytes; bytes *= 4) {
@@ -63,10 +66,15 @@ int main(int argc, char** argv) {
     auto pct = [&](double q) { return times[static_cast<size_t>(q * (times.size() - 1))]; };
     double med = pct(0.5), algbw = bytes / med / 1e3, busbw = algbw * factor;
     if (c.rank() == 0) {
-      std::printf("%12zu %10.1f %10.1f %10.1f %10.4f %10.4f\n", bytes, med, pct(0.05), pct(0.95), algbw, busbw);
+      // Only allreduce has more than one algorithm; the others are ring.
+      Algorithm a = op == "allreduce" ? c.choose(bytes) : Algorithm::ring;
+      double pred = (a == Algorithm::recursive_doubling ? c.model().recursive_doubling(bytes, p)
+                                                        : c.model().ring(bytes, p)) * 1e6;
+      std::printf("%12zu %10.1f %10.1f %10.1f %10.4f %10.4f %6s %12.1f\n", bytes, med, pct(0.05), pct(0.95),
+                  algbw, busbw, to_string(a), pred);
       if (csv) {
-        std::fprintf(csv, "%s,%d,%zu,%.1f,%.1f,%.1f,%.5f,%.5f\n", op.c_str(), p, bytes, med, pct(0.05),
-                     pct(0.95), algbw, busbw);
+        std::fprintf(csv, "%s,%d,%zu,%.1f,%.1f,%.1f,%.5f,%.5f,%s,%.1f\n", op.c_str(), p, bytes, med,
+                     pct(0.05), pct(0.95), algbw, busbw, to_string(a), pred);
       }
     }
   }

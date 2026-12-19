@@ -2,6 +2,7 @@ build*/
 .superpowers/
 __pycache__/
 *.csv
+results/
 research_notes/
 reports/
 Collective communication library project plan.md
