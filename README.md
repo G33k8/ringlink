@@ -20,7 +20,7 @@ there are. ringlink is that machinery.
 | M1 | Transport: rendezvous, TCP mesh, framed non-blocking messaging, emulated cluster | done |
 | M2 | Ring all-reduce, all-gather, reduce-scatter, broadcast, barrier | done |
 | M3 | Pipelining, recursive doubling, cost-model algorithm selection | done |
-| M3b | Profile-driven optimization, head-to-head vs Gloo at 1 and 10 Gbit/s | |
+| M3b | Profile-driven optimization, head-to-head vs Gloo at 1 and 10 Gbit/s | done |
 | M4 | PyTorch backend, DDP training vs Gloo | |
 | M5 | Async progress, communication/computation overlap | |
 | M6 | Failure detection, slow and lossy links | |
@@ -213,6 +213,82 @@ line up.
   faster than memory-bound addition, which M3b tests at 10 Gbit/s.
 - The 16 MB case still varies between runs (271–331 ms for identical
   settings); M3b investigates.
+
+## ringlink vs Gloo (M3b)
+
+`scripts/compare.sh N RATE DELAY MAX_BYTES` runs ringlink (auto) and then
+PyTorch 2.5.1's Gloo backend (`bench/gloo_allreduce.py`) back to back in the
+same containers with the same shaping, sizes and timing: barrier before
+every iteration, each iteration timed at its slowest rank, median of up to
+200. Gloo runs at its defaults; nothing is tuned down.
+
+**8 ranks, 1 Gbit/s, 100 µs** (two back-to-back repetitions agreed within 5%):
+
+| Size | Gloo | ringlink | ringlink speedup |
+| --- | --- | --- | --- |
+| 1 KB | 3.64 ms | 0.47 ms | **7.6×** |
+| 16 KB | 3.67 ms | 0.49 ms | **7.7×** |
+| 64 KB | 3.75 ms | 1.63 ms | 2.3× |
+| 256 KB | 4.04 ms | 3.88 ms | 1.04× |
+| 1 MB | 17.9 ms | 15.7 ms | 1.1–1.2× |
+| 4 MB | 67.0 ms | 66.6 ms | 1.0× |
+| 16 MB | 325 ms | 271 ms | 1.1× |
+
+**8 ranks, 10 Gbit/s, 100 µs:**
+
+| Size | Gloo | ringlink | ringlink speedup |
+| --- | --- | --- | --- |
+| 1 KB | 3.59 ms | 0.48 ms | **7.5×** |
+| 64 KB | 3.76 ms | 0.81 ms | **4.7×** |
+| 256 KB | 3.75 ms | 2.30 ms | 1.6× |
+| 1 MB | 7.79 ms | 6.11 ms | 1.3× |
+| 4 MB | 32.2 ms | 24.2 ms | 1.3× |
+| 16 MB | 121 ms | 104 ms | 1.16× |
+| 64 MB | 459 ms | 443 ms | 1.04× |
+
+Where the wins come from:
+
+- **Small messages: algorithm choice.** Gloo's PyTorch backend runs a ring
+  for every size; at 1 KB on 8 ranks that is ~3.6 ms of pure latency.
+  ringlink's cost model switches to recursive doubling (3 steps instead of
+  14). This is the headline: **7.5× lower latency for small all-reduces.**
+- **Large messages: a tie, as it should be.** Both libraries run a ring and
+  hit the same ceiling. With one core per rank ringlink is 4–30% ahead at 1–16
+  MB; with two cores per rank (below) they are equal. Nobody beats the
+  ceiling without sending fewer bytes.
+
+### What limits large messages at "10 Gbit/s"
+
+The shaped link is not the limit; the host is. Point-to-point ping-pong
+between two containers tops out at **0.577 GB/s** (4.6 Gbit/s). In a ring
+every rank sends and receives at once on one core, which halves that to
+~0.29 GB/s, and both libraries measure busbw 0.24–0.30 GB/s. The evidence:
+
+| Measurement | Result |
+| --- | --- |
+| Time split in 16 MB ring all-reduces (trace) | 98.5% `sendrecv`, 1.5% `reduce` |
+| CPU time, whole benchmark run | user 0.2 s, **sys 5.7 s (96% kernel)** |
+| Syscall time, local 4-rank run (`strace -c`) | 67% `sendmsg`, 32% `recvfrom`, `epoll_wait` 48 calls total |
+| 2 cores per rank instead of 1 (16 MB) | ringlink 105 → 91 ms; Gloo 121 → 91 ms: equal |
+
+The cost is the kernel copying bytes through TCP, not ringlink's code, the
+reduction, or the event loop. Gloo gains more from a second core because it
+runs two worker threads by default.
+
+### Optimization log
+
+Every attempt, including the ones that did not help.
+
+| # | Change | Evidence | Result |
+| --- | --- | --- | --- |
+| 1 | Recursive doubling + cost-model selection (M3) | 8 ranks, 1 KB | 1.98 → 0.47 ms (4.2×) |
+| 2 | Calibrate α by pairwise ping-pong, not a ring-exchange loop | α measured 10 µs on a 113 µs link | Auto now picks the faster algorithm at every size; 16 KB 1.88 → 0.49 ms |
+| 3 | Pipelining segment size, 1 Gbit/s | 64 KB … 16 MB segments | No effect (within noise): reduction is 1.1% of time |
+| 4 | Pipelining segment size, 10 Gbit/s | 16 MB on 8 ranks: 64 KB 123 ms, **256 KB 105 ms**, 1 MB 113 ms | Kept 256 KB: small segments cost syscalls, large ones lose overlap |
+| 5 | Vectorize the reduction | `-fopt-info-vec`: already vectorized (SSE) at -O3; reduction is 1.5% of time | Not pursued (AVX would save <1%) |
+| 6 | Replace epoll with io_uring / busy polling | 48 `epoll_wait` calls in a whole run; syscall time is in `sendmsg`/`recvfrom` | Not pursued: nothing to gain |
+| 7 | `MSG_ZEROCOPY` sends | Between containers the kernel delivers locally and copies anyway | Not pursued here; worth measuring on real NICs (M7) |
+| 8 | More CPU per rank | 2 cores: 16 MB 105 → 91 ms | Confirms kernel-bound. Next step: a second connection + thread per peer, which is what lets Gloo use the extra core |
 
 ## Build and test
 
