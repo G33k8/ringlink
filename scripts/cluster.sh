@@ -4,8 +4,8 @@
 #   scripts/cluster.sh N RATE DELAY -- COMMAND...
 #   scripts/cluster.sh 2 1gbit 100us -- build/ringlink_pingpong
 #
-# Each container gets its own CPU core (--cpuset-cpus) so ranks do not
-# steal each other's cycles, and shapes its own link before starting.
+# Each container gets its own CPU core(s) (--cpuset-cpus, CORES_PER_RANK,
+# default 1) so ranks do not steal each other's cycles, and shapes its own link before starting.
 # Rank 0's output is printed; the others go to /tmp/ringlink-rank<r>.log.
 # RINGLINK_* variables are passed through; ./results is mounted for CSVs
 # and traces.
@@ -13,7 +13,8 @@ set -euo pipefail
 N=${1:?node count}; RATE=${2:?rate}; DELAY=${3:?delay}; shift 3
 [ "${1:-}" = "--" ] && shift
 CORES=$(nproc)
-if [ "$N" -gt "$CORES" ]; then
+CPR=${CORES_PER_RANK:-1}  # cores pinned to each container
+if [ $((N * CPR)) -gt "$CORES" ]; then
   echo "warning: $N ranks on $CORES cores, CPU contention will distort results" >&2
 fi
 
@@ -34,7 +35,7 @@ mkdir -p results
 
 for r in $(seq $((N - 1)) -1 0); do
   docker run -d --name "rank$r" --hostname "rank$r" --network "$NET" \
-    --cap-add NET_ADMIN --cpuset-cpus "$((r % CORES))" -v "$PWD/results:/ringlink/results" \
+    --cap-add NET_ADMIN --cpuset-cpus "$(( (r * CPR) % CORES ))-$(( (r * CPR) % CORES + CPR - 1 ))" -v "$PWD/results:/ringlink/results" \
     -e RANK="$r" -e WORLD_SIZE="$N" -e MASTER_ADDR=rank0 -e MASTER_PORT=29500 "${ENVS[@]}" \
     "$IMAGE" sh -c "scripts/shape.sh $RATE $DELAY && $*" >/dev/null
 done

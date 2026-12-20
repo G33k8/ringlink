@@ -11,6 +11,8 @@
 //
 // Usage: ringlink_collective [op] [max_bytes] [csv_path]
 //   op: allreduce (default) | allgather | reduce_scatter | broadcast
+#include <sys/resource.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -79,5 +81,12 @@ int main(int argc, char** argv) {
     }
   }
   if (csv) std::fclose(csv);
+  // Where the CPU went: user = ringlink + reduction, sys = kernel TCP/IP.
+  rusage ru{};
+  getrusage(RUSAGE_SELF, &ru);
+  if (c.rank() == 0) {
+    std::printf("cpu: user %.2f s, sys %.2f s\n", ru.ru_utime.tv_sec + ru.ru_utime.tv_usec / 1e6,
+                ru.ru_stime.tv_sec + ru.ru_stime.tv_usec / 1e6);
+  }
   return 0;
 }
