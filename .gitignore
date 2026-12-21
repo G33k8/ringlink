@@ -6,3 +6,5 @@ results/
 research_notes/
 reports/
 Collective communication library project plan.md
+.venv/
+*.egg-info/

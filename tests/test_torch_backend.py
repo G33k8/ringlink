@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""ringlink through torch.distributed, on 3 local processes (not a power of
+two, so recursive doubling's fold path runs too).
+
+Run: python tests/test_torch_backend.py   (exits non-zero on failure)
+"""
+import os
+import socket
+import sys
+
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+import torch.nn as nn
+
+import ringlink  # noqa: F401  registers the backend
+
+WORLD = 3
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def collectives(rank, world, port):
+    dist.init_process_group("ringlink", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world)
+
+    for dtype in (torch.float32, torch.float64, torch.int32, torch.int64):
+        t = torch.arange(10, dtype=dtype) + rank
+        dist.all_reduce(t)
+        assert torch.equal(t, torch.arange(10, dtype=dtype) * world + sum(range(world))), (dtype, t)
+    t = torch.tensor([float(rank)])
+    dist.all_reduce(t, op=dist.ReduceOp.MAX)
+    assert t.item() == world - 1
+
+    # Non-contiguous tensors are reduced through a contiguous copy.
+    m = torch.ones(4, 6)[:, ::2] * (rank + 1)
+    dist.all_reduce(m)
+    assert torch.all(m == sum(range(1, world + 1)))
+
+    # Large enough that the cost model picks ring rather than doubling.
+    big = torch.full((1 << 20,), float(rank))
+    dist.all_reduce(big)
+    assert torch.all(big == sum(range(world)))
+
+    b = torch.full((5,), float(rank))
+    dist.broadcast(b, src=1)
+    assert torch.all(b == 1)
+
+    outs = [torch.zeros(3) for _ in range(world)]
+    dist.all_gather(outs, torch.full((3,), float(rank)))
+    assert all(torch.all(o == r) for r, o in enumerate(outs))
+
+    flat = torch.zeros(3 * world, dtype=torch.int64)
+    dist.all_gather_into_tensor(flat, torch.full((3,), rank, dtype=torch.int64))
+    assert torch.equal(flat, torch.arange(world).repeat_interleave(3))
+
+    # Async: the call returns before the work is done; the future completes it.
+    t = torch.ones(1000)
+    work = dist.all_reduce(t, async_op=True)
+    fut = work.get_future().then(lambda f: f.value()[0] * 2)
+    assert torch.all(fut.wait() == 2 * world)
+    work.wait()
+
+    try:
+        dist.all_reduce(torch.ones(2, dtype=torch.float16))
+        raise AssertionError("float16 should be rejected")
+    except RuntimeError as e:
+        assert "unsupported dtype" in str(e)
+
+    dist.barrier()
+    dist.destroy_process_group()
+
+
+def train(rank, world, port, backend, out):
+    dist.init_process_group(backend, init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world)
+    torch.manual_seed(0)
+    model = nn.Sequential(nn.Linear(20, 64), nn.ReLU(), nn.BatchNorm1d(64), nn.Linear(64, 4))
+    # bucket_cap_mb tiny: several buckets per step, all in flight at once.
+    ddp = nn.parallel.DistributedDataParallel(model, bucket_cap_mb=0.001)
+    opt = torch.optim.SGD(ddp.parameters(), lr=0.1)
+    g = torch.Generator().manual_seed(rank)
+    for _ in range(5):
+        x, y = torch.randn(16, 20, generator=g), torch.randint(0, 4, (16,), generator=g)
+        opt.zero_grad()
+        nn.functional.cross_entropy(ddp(x), y).backward()
+        opt.step()
+    params = torch.cat([p.detach().flatten() for p in model.parameters()])
+    gathered = [torch.zeros_like(params) for _ in range(world)]
+    dist.all_gather(gathered, params)
+    if rank == 0:
+        torch.save(gathered, out)
+    dist.destroy_process_group()
+
+
+def main():
+    mp.spawn(collectives, args=(WORLD, free_port()), nprocs=WORLD)
+    print("collectives: ok")
+
+    tmp = os.environ.get("TMPDIR", "/tmp")
+    results = {}
+    for backend in ("ringlink", "gloo"):
+        path = os.path.join(tmp, f"ringlink_ddp_{backend}_{os.getpid()}.pt")
+        mp.spawn(train, args=(WORLD, free_port(), backend, path), nprocs=WORLD)
+        results[backend] = torch.load(path, weights_only=True)
+        os.remove(path)
+    rl, gl = results["ringlink"], results["gloo"]
+    # Replicas must agree to the bit, or they drift apart.
+    assert all(torch.equal(rl[0], p) for p in rl[1:]), "ringlink replicas diverged"
+    # Same training as Gloo, up to float summation order.
+    diff = (rl[0] - gl[0]).abs().max().item()
+    assert torch.allclose(rl[0], gl[0], atol=1e-5), f"DDP on ringlink differs from gloo by {diff}"
+    print(f"ddp: replicas identical; max difference from gloo {diff:.2e}")
+
+
+if __name__ == "__main__":
+    main()
+    sys.exit(0)
