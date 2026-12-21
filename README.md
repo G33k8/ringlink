@@ -21,7 +21,7 @@ there are. ringlink is that machinery.
 | M2 | Ring all-reduce, all-gather, reduce-scatter, broadcast, barrier | done |
 | M3 | Pipelining, recursive doubling, cost-model algorithm selection | done |
 | M3b | Profile-driven optimization, head-to-head vs Gloo at 1 and 10 Gbit/s | done |
-| M4 | PyTorch backend, DDP training vs Gloo | |
+| M4 | PyTorch backend, DDP training vs Gloo | done |
 | M5 | Async progress, communication/computation overlap | |
 | M6 | Failure detection, slow and lossy links | |
 | M7 | Real-cluster runs, write-up | |
@@ -289,6 +289,85 @@ Every attempt, including the ones that did not help.
 | 6 | Replace epoll with io_uring / busy polling | 48 `epoll_wait` calls in a whole run; syscall time is in `sendmsg`/`recvfrom` | Not pursued: nothing to gain |
 | 7 | `MSG_ZEROCOPY` sends | Between containers the kernel delivers locally and copies anyway | Not pursued here; worth measuring on real NICs (M7) |
 | 8 | More CPU per rank | 2 cores: 16 MB 105 → 91 ms | Confirms kernel-bound. Next step: a second connection + thread per peer, which is what lets Gloo use the extra core |
+
+## PyTorch backend (M4)
+
+```python
+import ringlink                       # registers the "ringlink" backend
+torch.distributed.init_process_group("ringlink")
+model = DistributedDataParallel(model)  # unchanged DDP script
+```
+
+```bash
+pip install --no-build-isolation .    # builds against the installed torch (pinned: 2.5.1, CPU)
+```
+
+`python/backend.cpp` subclasses PyTorch's `c10d::Backend` and implements
+what DDP calls on CPU: `allreduce` (each gradient bucket, every step),
+`broadcast` (parameters at start-up, BatchNorm buffers before each
+forward), `allgather` and `_allgather_base` (shape checks at start-up)
+and `barrier`. Scope is DDP; FSDP would also need reduce-scatter.
+
+**Asynchronous by design.** DDP's reducer launches an all-reduce as soon as
+a bucket's gradients are ready and calls `getFuture()` on the result,
+which PyTorch's base `Work` class does not implement. So every call queues
+a task to one progress thread that owns the Communicator and returns a
+`Work` backed by a `c10::ivalue::Future` at once. While bucket k is on the
+wire, backward keeps computing the gradients of bucket k+1. The single
+thread also runs collectives strictly in call order, and every rank issues
+the same order, so ranks never disagree about which collective is next.
+`RINGLINK_SYNC=1` runs collectives in the calling thread instead, as the
+baseline for M5.
+
+**Rendezvous through PyTorch's store.** torchrun's TCPStore already owns
+`MASTER_PORT`, so rank 0 picks a free port and a random job ID and
+publishes both through the store that PyTorch hands every backend.
+
+**Tested** by `tests/test_torch_backend.py` on 3 processes: every dtype and
+op, non-contiguous tensors, all-gather in both forms, async futures with
+`.then()`, rejection of unsupported dtypes, and DDP training (several
+buckets in flight, BatchNorm buffers) on ringlink vs Gloo: replicas stay
+bitwise identical, and final weights match Gloo's to 1.5e-8 (summation
+order).
+
+### M4 results: CIFAR-10 on the emulated cluster
+
+A 2.2M-parameter CNN (9 MB of gradients per step), global batch 256 split
+across ranks, one core per rank, 1 Gbit/s links with 100 µs delay. Same
+script for both backends; only the backend name differs.
+
+**Throughput** (40 steps, first 5 excluded):
+
+| Ranks | ringlink | Gloo | ringlink scaling efficiency |
+| --- | --- | --- | --- |
+| 1 | 285 img/s | 276 img/s | – |
+| 4 | 686 img/s | 670 img/s | 60% |
+| 8 | 869 img/s | 870 img/s | 38% |
+
+- **Throughput matches Gloo** (within 2.5%). DDP's buckets are megabytes,
+  where M3b showed both libraries at the same ceiling; ringlink's
+  small-message advantage does not come into play.
+- **Scaling is communication-bound.** Each step moves 9 MB of gradients
+  through a ring on 1 Gbit/s links: about 135 ms, against a compute time
+  that shrinks from 900 ms on one rank to ~110 ms on eight. M5 measures how
+  much of that communication the async progress thread already hides.
+
+**Accuracy** (3 epochs, same global batch and hyperparameters, test set of 10,000):
+
+| Setup | Test accuracy | Throughput |
+| --- | --- | --- |
+| 1 rank | 71.6% | 257 img/s |
+| 4 ranks, ringlink | 69.2% | 668 img/s |
+| 4 ranks, Gloo | 69.8% | 679 img/s |
+
+- **ringlink trains like Gloo:** 0.6 points apart, which is within the
+  run-to-run spread of one seed (the two backends sum floats in different
+  orders, so trajectories diverge slightly).
+- **4 ranks vs 1 rank is 2.4 points lower for both backends,** so it is not
+  the communication. DDP keeps BatchNorm statistics per rank: each rank
+  normalises over 64 images instead of 256. `SyncBatchNorm` would close the
+  gap at the cost of an extra all-reduce per BatchNorm layer.
+- One run per configuration; treat sub-point differences as noise.
 
 ## Build and test
 
