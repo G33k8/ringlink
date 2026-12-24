@@ -9,6 +9,10 @@ Env: RANK, WORLD_SIZE, MASTER_ADDR, MASTER_PORT (torchrun names) and
   GLOBAL_BATCH images per step across all ranks (default 256)
   DATA        CIFAR-10 directory              (default results/data)
   CSV         append a result row here        (optional)
+  BUCKET_MB   DDP gradient bucket size        (default 25, DDP's own)
+  HOOK        none | noop | powersgd          (default none)
+              noop skips communication entirely: the no-network upper bound.
+  RINGLINK_SYNC=1 makes ringlink collectives block (no overlap).
 
 The global batch stays fixed, so 1, 4 and 8 ranks train the same model
 with the same hyperparameters, and accuracy is directly comparable.
@@ -55,7 +59,21 @@ test_set = torchvision.datasets.CIFAR10(data_dir, train=False, transform=T.Compo
 sampler = torch.utils.data.distributed.DistributedSampler(train_set, world, rank, seed=0)
 loader = torch.utils.data.DataLoader(train_set, batch_size=global_batch // world, sampler=sampler, drop_last=True)
 
-model = nn.parallel.DistributedDataParallel(cnn())
+bucket_mb = float(os.environ.get("BUCKET_MB", "25"))
+hook = os.environ.get("HOOK", "none")
+model = nn.parallel.DistributedDataParallel(cnn(), bucket_cap_mb=bucket_mb)
+if hook == "noop":
+    def noop(_, bucket):
+        fut = torch.futures.Future()
+        fut.set_result(bucket.buffer())
+        return fut
+    model.register_comm_hook(None, noop)
+elif hook == "powersgd":
+    from torch.distributed.algorithms.ddp_comm_hooks import powerSGD_hook as psgd
+    state = psgd.PowerSGDState(process_group=None, matrix_approximation_rank=2, start_powerSGD_iter=2)
+    model.register_comm_hook(state, psgd.powerSGD_hook)
+elif hook != "none":
+    raise SystemExit(f"unknown HOOK {hook}")
 opt = torch.optim.SGD(model.parameters(), lr=0.05, momentum=0.9, weight_decay=5e-4)
 loss_fn = nn.CrossEntropyLoss()
 
@@ -93,13 +111,14 @@ if rank == 0:
         for x, y in torch.utils.data.DataLoader(test_set, batch_size=500):
             correct += (model.module(x).argmax(1) == y).sum().item()
     accuracy = correct / len(test_set)
-    print(f"backend={backend} world={world} steps={step} images/s={images_per_s:.1f} "
-          f"median_step_ms={step_ms:.1f} test_acc={accuracy:.4f}")
+    mode = "sync" if os.environ.get("RINGLINK_SYNC") == "1" else "async"
+    print(f"backend={backend} mode={mode} hook={hook} bucket_mb={bucket_mb:g} world={world} steps={step} "
+          f"images/s={images_per_s:.1f} median_step_ms={step_ms:.1f} test_acc={accuracy:.4f}")
     if os.environ.get("CSV"):
         new = not os.path.exists(os.environ["CSV"])
         with open(os.environ["CSV"], "a") as f:
             if new:
-                f.write("backend,world,steps,images_per_s,median_step_ms,test_acc\n")
-            f.write(f"{backend},{world},{step},{images_per_s:.1f},{step_ms:.1f},{accuracy:.4f}\n")
+                f.write("backend,mode,hook,bucket_mb,world,steps,images_per_s,median_step_ms,test_acc\n")
+            f.write(f"{backend},{mode},{hook},{bucket_mb:g},{world},{step},{images_per_s:.1f},{step_ms:.1f},{accuracy:.4f}\n")
 dist.barrier()
 dist.destroy_process_group()

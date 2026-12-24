@@ -95,7 +95,47 @@ def train(rank, world, port, backend, out):
     dist.destroy_process_group()
 
 
+def powersgd(rank, world, port):
+    # PowerSGD's hook calls .wait() on a new all-reduce from inside a future
+    # callback. If callbacks ran on a progress thread, that thread would wait
+    # on work queued behind itself: a deadlock (found in M5).
+    from torch.distributed.algorithms.ddp_comm_hooks import powerSGD_hook as psgd
+
+    dist.init_process_group("ringlink", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world)
+    torch.manual_seed(0)
+    model = nn.parallel.DistributedDataParallel(nn.Sequential(nn.Linear(64, 64), nn.ReLU(), nn.Linear(64, 4)))
+    state = psgd.PowerSGDState(process_group=None, matrix_approximation_rank=2, start_powerSGD_iter=2)
+    model.register_comm_hook(state, psgd.powerSGD_hook)
+    for _ in range(6):
+        nn.functional.mse_loss(model(torch.randn(8, 64)), torch.randn(8, 4)).backward()
+    dist.destroy_process_group()
+
+
+def concurrent(rank, world, port):
+    dist.init_process_group("ringlink", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world)
+    # Two async all-reduces on the same tensor land on different streams;
+    # the second must still see the first's result.
+    t = torch.ones(1000)
+    w1 = dist.all_reduce(t, async_op=True)
+    w2 = dist.all_reduce(t, async_op=True)
+    w1.wait()
+    w2.wait()
+    assert torch.all(t == world * world), t[:3]
+    # Many independent ones in flight at once.
+    ts = [torch.full((5000,), float(i)) for i in range(16)]
+    works = [dist.all_reduce(x, async_op=True) for x in ts]
+    for w in works:
+        w.wait()
+    assert all(torch.all(x == i * world) for i, x in enumerate(ts))
+    dist.barrier()
+    dist.destroy_process_group()
+
+
 def main():
+    mp.spawn(powersgd, args=(WORLD, free_port()), nprocs=WORLD)
+    print("powersgd hook: ok")
+    mp.spawn(concurrent, args=(WORLD, free_port()), nprocs=WORLD)
+    print("concurrent async: ok")
     mp.spawn(collectives, args=(WORLD, free_port()), nprocs=WORLD)
     print("collectives: ok")
 
