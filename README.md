@@ -22,7 +22,7 @@ there are. ringlink is that machinery.
 | M3 | Pipelining, recursive doubling, cost-model algorithm selection | done |
 | M3b | Profile-driven optimization, head-to-head vs Gloo at 1 and 10 Gbit/s | done |
 | M4 | PyTorch backend, DDP training vs Gloo | done |
-| M5 | Async progress, communication/computation overlap | |
+| M5 | Async progress, communication/computation overlap | done |
 | M6 | Failure detection, slow and lossy links | |
 | M7 | Real-cluster runs, write-up | |
 
@@ -73,6 +73,8 @@ naming the peer, never a hang.
 | Pick the algorithm from a calibrated cost model | Fixed size thresholds (Open MPI's default) | Thresholds tuned on one network are wrong on another; the model adapts and its predictions can be checked against measurements. |
 | Agree on the model by all-reduce (max) | Each rank uses its own measurement | Different measurements could make ranks choose different algorithms for the same call. |
 | Calibrate by pairwise ping-pong | Ring neighbour exchange | The ring loop pipelines and measured 10 µs on a 113 µs link. |
+| Two communication streams, round-robin by call count | One progress thread; streams chosen by tensor address | One thread serialised DDP's buckets and lost to Gloo by 4%. Addresses differ between ranks, call order does not. |
+| Complete futures off the progress thread | Complete inline | Inline completion runs user callbacks on the progress thread; PowerSGD's callbacks wait on new collectives and deadlocked it. |
 | Trusted-network threat model | TLS, peer auth | Same as NCCL and Gloo: training clusters run on a private network. Messages are still validated. |
 
 ## Collectives (M2)
@@ -368,6 +370,98 @@ script for both backends; only the backend name differs.
   normalises over 64 images instead of 256. `SyncBatchNorm` would close the
   gap at the cost of an extra all-reduce per BatchNorm layer.
 - One run per configuration; treat sub-point differences as noise.
+
+## Overlapping communication with computation (M5)
+
+DDP already groups gradients into buckets and launches each bucket's
+all-reduce from an autograd hook while backward continues. Whether that
+actually overlaps depends on the backend returning immediately, on bucket
+sizes, and on not running user callbacks on the progress thread. M5
+measures all three.
+
+All runs: 8 ranks, 1 Gbit/s, 100 µs, CIFAR-10 CNN, 40 steps.
+`RINGLINK_SYNC=1` makes collectives block in the caller (no overlap); the
+`noop` hook skips communication entirely (the no-network upper bound).
+
+### Finding 1: DDP's default bucket hides nothing for this model
+
+| 2 cores/rank | async | blocking |
+| --- | --- | --- |
+| 25 MB buckets (DDP default) | 885 img/s | 883 img/s |
+
+A trace of rank 0 (`RINGLINK_TRACE` plus timestamps around `backward()`)
+showed why: the model's 9 MB of gradients fit in **one** 25 MB bucket,
+which is only full 73 ms into a ~90 ms backward. The single all-reduce
+starts with almost no compute left to hide behind. My first guess, that
+one core cannot both compute and drive TCP, was wrong: the same flat
+result held with two cores.
+
+### Finding 2: smaller buckets let the big layer go early
+
+| | async | blocking | async gain |
+| --- | --- | --- | --- |
+| 1 MB buckets, 1 core/rank | 832 img/s | 720 img/s | **+16%** (step 354 → 306 ms) |
+| 1 MB buckets, 2 cores/rank | 926 img/s | 815 img/s | **+14%** (step 312 → 273 ms) |
+| 0.25 MB buckets, 2 cores/rank | 905 img/s | 784 img/s | +15% |
+
+With 1 MB buckets the 8.4 MB fully-connected layer gets a bucket of its
+own. Its gradient is ready early in backward and goes on the wire while the
+convolutions, most of the compute, are still running.
+
+### Finding 3: one progress thread lost to Gloo; two streams beat it
+
+With 1 MB buckets on 2 cores Gloo was ahead (959–989 img/s vs 926–948).
+Hypothesis: DDP fires several bucket all-reduces in quick succession, and
+one progress thread runs them strictly one after another, while Gloo's two
+worker threads keep two on the wire and spread the kernel's TCP work over
+two cores. Test: with **one** core per rank Gloo's lead disappeared (856 vs
+878 img/s), as the hypothesis predicts.
+
+Fix: `RINGLINK_STREAMS` (default 2) independent Communicators, each with
+its own TCP mesh and progress thread. All-reduce k goes to stream k mod n;
+every rank issues the same calls in the same order, so every rank makes
+the same assignment (choosing by memory address or by timing would differ
+between ranks and deadlock). An operation on a tensor that is still in
+flight waits for the earlier operation, so PyTorch's in-order semantics
+hold. A test issues two async all-reduces on the same tensor; with the
+ordering removed it failed 5 of 5 runs.
+
+| 8 ranks, 1 MB buckets, 2 cores/rank | runs (img/s) | median |
+| --- | --- | --- |
+| Gloo | 989, 902, 984 | 984 |
+| ringlink, 1 stream | 948 | 948 |
+| **ringlink, 2 streams** | 1044, 1032, 1062 | **1044 (+6% over Gloo)** |
+
+Every 2-stream ringlink run beat every Gloo run. Against blocking
+collectives, async plus two streams cuts step time **22%** (312 → 245 ms).
+The no-communication bound is 1,678–1,758 img/s, so ~120 ms of
+communication per step is still exposed: 9 MB through a 1 Gbit/s ring
+takes longer than the backward pass it could hide behind.
+
+### Finding 4: a deadlock with PowerSGD, and a mismatch both libraries hit
+
+PyTorch's PowerSGD hook calls `.wait()` on a new all-reduce from inside a
+future callback. Callbacks run on whichever thread completes the future,
+which was ringlink's progress thread: it waited on work queued behind
+itself, forever. Futures are now completed on a separate thread. A
+regression test runs PowerSGD under DDP; it hung before the fix.
+
+With several buckets, PowerSGD on CPU then failed on **both** backends:
+callbacks for different buckets finish in different orders on different
+ranks, so ranks issue collectives in different orders. Gloo reported
+`Connection reset by peer`; ringlink's tag check reported the actual
+problem: `rank 0 is in allreduce #25 (f32) but rank 1 sent allreduce #25
+(f32): sizes differ (1920 vs 36864 bytes per step)`. With one bucket the
+order is fixed and both work:
+
+| Default buckets, 2 cores/rank | ringlink | Gloo |
+| --- | --- | --- |
+| No compression | 868 img/s | 892 img/s |
+| PowerSGD, rank 2 | **1,366 img/s** | 1,299 img/s |
+
+PowerSGD sends low-rank factors instead of full gradients: +57%
+throughput. Its accuracy after 40 steps is lower (30% vs 41%); compression
+with error feedback needs longer runs to judge.
 
 ## Build and test
 
