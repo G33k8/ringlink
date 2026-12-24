@@ -4,9 +4,19 @@
 // bucket, every step), broadcast (parameters at start-up, buffers before
 // each forward), allgather (shape checks at start-up) and barrier. All of
 // them return a Work whose future DDP chains on, so they must run
-// asynchronously: each call is queued to one progress thread that owns the
+// asynchronously: each call is queued to a progress thread that owns a
 // Communicator, and returns at once. DDP keeps computing gradients for the
 // next bucket while earlier buckets are on the wire.
+//
+// Streams: RINGLINK_STREAMS (default 2) independent Communicators, each
+// with its own TCP mesh and progress thread, so two buckets can be on the
+// wire at once and the kernel's TCP work spreads over two cores. All-reduce
+// k goes to stream k mod n: every rank issues the same calls in the same
+// order, so every rank makes the same assignment (a choice based on memory
+// addresses or timing would differ between ranks and deadlock). Other
+// collectives use stream 0. To keep PyTorch's in-order semantics, an
+// operation whose tensor overlaps one still in flight waits for it first,
+// and a barrier waits for everything in flight.
 #include <torch/extension.h>
 #include <torch/csrc/distributed/c10d/Backend.hpp>
 #include <torch/csrc/distributed/c10d/Store.hpp>
@@ -20,6 +30,7 @@
 #include <cstdlib>
 #include <deque>
 #include <functional>
+#include <list>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -93,40 +104,57 @@ class ProcessGroupRinglink : public c10d::Backend {
   ProcessGroupRinglink(const c10::intrusive_ptr<c10d::Store>& store, int rank, int size,
                        std::chrono::milliseconds timeout)
       : Backend(rank, size) {
-    // torchrun's TCPStore already owns MASTER_PORT, so rank 0 picks a free
-    // port for ringlink's own rendezvous and publishes it through the
-    // store, with a random job id so two process groups never cross.
-    ringlink::Options o = ringlink::Options::from_env();
-    o.rank = rank;
-    o.world = size;
-    o.timeout = timeout;
-    if (rank == 0) {
-      std::random_device rd;
-      uint64_t job = (static_cast<uint64_t>(rd()) << 32) | rd();
-      std::string value = std::to_string(free_port()) + " " + std::to_string(job);
-      store->set("ringlink_rendezvous", std::vector<uint8_t>(value.begin(), value.end()));
-    }
-    auto bytes = store->get("ringlink_rendezvous");
-    std::string value(bytes.begin(), bytes.end());
-    size_t space = value.find(' ');
-    o.master_port = static_cast<uint16_t>(std::stoi(value.substr(0, space)));
-    o.job_id = std::stoull(value.substr(space + 1));
-    comm_ = std::make_unique<ringlink::Communicator>(o);
-
+    const char* n = std::getenv("RINGLINK_STREAMS");
+    int nstreams = n ? std::max(1, std::atoi(n)) : 2;
     // RINGLINK_SYNC=1 runs every collective in the calling thread: the
-    // baseline for measuring how much the async progress thread overlaps.
+    // baseline for measuring how much the async progress threads overlap.
     const char* sync = std::getenv("RINGLINK_SYNC");
     sync_ = sync && std::string(sync) == "1";
-    if (!sync_) worker_ = std::thread([this] { loop(); });
+    if (sync_) nstreams = 1;
+
+    for (int i = 0; i < nstreams; ++i) {
+      // torchrun's TCPStore already owns MASTER_PORT, so rank 0 picks a
+      // free port per stream for ringlink's own rendezvous and publishes it
+      // through the store, with a random job id so meshes never cross.
+      ringlink::Options o = ringlink::Options::from_env();
+      o.rank = rank;
+      o.world = size;
+      o.timeout = timeout;
+      std::string key = "ringlink_rendezvous_" + std::to_string(i);
+      if (rank == 0) {
+        std::random_device rd;
+        uint64_t job = (static_cast<uint64_t>(rd()) << 32) | rd();
+        std::string value = std::to_string(free_port()) + " " + std::to_string(job);
+        store->set(key, std::vector<uint8_t>(value.begin(), value.end()));
+      }
+      auto bytes = store->get(key);
+      std::string value(bytes.begin(), bytes.end());
+      size_t space = value.find(' ');
+      o.master_port = static_cast<uint16_t>(std::stoi(value.substr(0, space)));
+      o.job_id = std::stoull(value.substr(space + 1));
+      auto st = std::make_unique<Stream>();
+      st->comm = std::make_unique<ringlink::Communicator>(o);
+      streams_.push_back(std::move(st));
+    }
+    if (!sync_) {
+      for (auto& st : streams_) {
+        Stream* raw = st.get();
+        raw->worker = std::thread([raw] { raw->loop(); });
+      }
+    }
   }
 
   ~ProcessGroupRinglink() override {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      stop_ = true;
+    for (auto& st : streams_) {
+      {
+        std::lock_guard<std::mutex> lock(st->mu);
+        st->stop = true;
+      }
+      st->cv.notify_all();
     }
-    cv_.notify_all();
-    if (worker_.joinable()) worker_.join();
+    for (auto& st : streams_) {
+      if (st->worker.joinable()) st->worker.join();
+    }
   }
 
   const std::string getBackendName() const override { return "ringlink"; }
@@ -137,10 +165,12 @@ class ProcessGroupRinglink : public c10d::Backend {
     at::Tensor t = tensors[0];
     DataType dt = to_dtype(t);
     ReduceOp op = to_op(opts.reduceOp);
-    return enqueue(c10d::OpType::ALLREDUCE, {t}, [this, t, dt, op] {
-      at::Tensor c = t.contiguous();
-      comm_->allreduce(c.data_ptr(), c.numel(), dt, op);
-      if (!c.is_same(t)) t.copy_(c);
+    size_t s = next_allreduce_++ % streams_.size();
+    ringlink::Communicator* c = streams_[s]->comm.get();
+    return enqueue(c10d::OpType::ALLREDUCE, {t}, s, {t}, false, [c, t, dt, op] {
+      at::Tensor ct = t.contiguous();
+      c->allreduce(ct.data_ptr(), ct.numel(), dt, op);
+      if (!ct.is_same(t)) t.copy_(ct);
     });
   }
 
@@ -150,10 +180,11 @@ class ProcessGroupRinglink : public c10d::Backend {
     at::Tensor t = tensors[0];
     DataType dt = to_dtype(t);
     int root = static_cast<int>(opts.rootRank);
-    return enqueue(c10d::OpType::BROADCAST, {t}, [this, t, dt, root] {
-      at::Tensor c = t.contiguous();
-      comm_->broadcast(c.data_ptr(), c.numel(), dt, root);
-      if (!c.is_same(t)) t.copy_(c);
+    ringlink::Communicator* c = streams_[0]->comm.get();
+    return enqueue(c10d::OpType::BROADCAST, {t}, 0, {t}, false, [c, t, dt, root] {
+      at::Tensor ct = t.contiguous();
+      c->broadcast(ct.data_ptr(), ct.numel(), dt, root);
+      if (!ct.is_same(t)) t.copy_(ct);
     });
   }
 
@@ -171,11 +202,15 @@ class ProcessGroupRinglink : public c10d::Backend {
                   "ringlink: allgather outputs must match the input");
     }
     DataType dt = to_dtype(in);
-    return enqueue(c10d::OpType::ALLGATHER, outs, [this, in, outs, dt] {
-      at::Tensor c = in.contiguous();
-      at::Tensor flat = at::empty({static_cast<int64_t>(size_) * c.numel()}, c.options());
-      comm_->allgather(c.data_ptr(), flat.data_ptr(), c.numel(), dt);
-      for (int r = 0; r < size_; ++r) outs[r].copy_(flat.narrow(0, r * c.numel(), c.numel()).view_as(outs[r]));
+    std::vector<at::Tensor> touched = outs;
+    touched.push_back(in);
+    ringlink::Communicator* c = streams_[0]->comm.get();
+    int world = size_;
+    return enqueue(c10d::OpType::ALLGATHER, outs, 0, touched, false, [c, in, outs, dt, world] {
+      at::Tensor ci = in.contiguous();
+      at::Tensor flat = at::empty({static_cast<int64_t>(world) * ci.numel()}, ci.options());
+      c->allgather(ci.data_ptr(), flat.data_ptr(), ci.numel(), dt);
+      for (int r = 0; r < world; ++r) outs[r].copy_(flat.narrow(0, r * ci.numel(), ci.numel()).view_as(outs[r]));
     });
   }
 
@@ -188,17 +223,64 @@ class ProcessGroupRinglink : public c10d::Backend {
     TORCH_CHECK(output.is_contiguous(), "ringlink: output must be contiguous");
     at::Tensor in = input, out = output;
     DataType dt = to_dtype(in);
-    return enqueue(c10d::OpType::_ALLGATHER_BASE, {out}, [this, in, out, dt] {
-      at::Tensor c = in.contiguous();
-      comm_->allgather(c.data_ptr(), out.data_ptr(), c.numel(), dt);
+    ringlink::Communicator* c = streams_[0]->comm.get();
+    return enqueue(c10d::OpType::_ALLGATHER_BASE, {out}, 0, {in, out}, false, [c, in, out, dt] {
+      at::Tensor ci = in.contiguous();
+      c->allgather(ci.data_ptr(), out.data_ptr(), ci.numel(), dt);
     });
   }
 
   c10::intrusive_ptr<c10d::Work> barrier(const c10d::BarrierOptions& /*opts*/) override {
-    return enqueue(c10d::OpType::BARRIER, {}, [this] { comm_->barrier(); });
+    ringlink::Communicator* c = streams_[0]->comm.get();
+    return enqueue(c10d::OpType::BARRIER, {}, 0, {}, true, [c] { c->barrier(); });
   }
 
  private:
+  struct Stream {
+    std::unique_ptr<ringlink::Communicator> comm;
+    std::thread worker;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::function<void()>> queue;
+    bool stop = false;
+
+    // Runs tasks strictly in enqueue order.
+    void loop() {
+      for (;;) {
+        std::function<void()> task;
+        {
+          std::unique_lock<std::mutex> lock(mu);
+          cv.wait(lock, [this] { return stop || !queue.empty(); });
+          if (queue.empty()) return;  // stop and drained
+          task = std::move(queue.front());
+          queue.pop_front();
+        }
+        task();
+      }
+    }
+  };
+
+  // A collective that has been enqueued and not finished: the storage
+  // ranges it reads or writes.
+  struct InFlight {
+    std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
+    bool everything;  // a barrier: ordered after and before everything
+    c10::intrusive_ptr<RinglinkWork> work;
+  };
+
+  static std::pair<uintptr_t, uintptr_t> range_of(const at::Tensor& t) {
+    auto begin = reinterpret_cast<uintptr_t>(t.storage().data());
+    return {begin, begin + t.storage().nbytes()};
+  }
+
+  static bool overlaps(const InFlight& a, const InFlight& b) {
+    if (a.everything || b.everything) return true;
+    for (auto& x : a.ranges)
+      for (auto& y : b.ranges)
+        if (x.first < y.second && y.first < x.second) return true;
+    return false;
+  }
+
   static uint16_t free_port() {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in a{};
@@ -210,52 +292,68 @@ class ProcessGroupRinglink : public c10d::Backend {
     return ntohs(a.sin_port);
   }
 
-  c10::intrusive_ptr<c10d::Work> enqueue(c10d::OpType op, std::vector<at::Tensor> outputs,
+  c10::intrusive_ptr<c10d::Work> enqueue(c10d::OpType op, std::vector<at::Tensor> outputs, size_t stream,
+                                         const std::vector<at::Tensor>& touched, bool everything,
                                          std::function<void()> fn) {
     auto work = c10::make_intrusive<RinglinkWork>(op, std::move(outputs));
-    auto task = [work, fn = std::move(fn)] {
+    InFlight entry{{}, everything, work};
+    for (auto& t : touched) entry.ranges.push_back(range_of(t));
+
+    // Earlier in-flight operations this one must follow.
+    std::vector<c10::intrusive_ptr<RinglinkWork>> deps;
+    std::list<InFlight>::iterator self;
+    {
+      std::lock_guard<std::mutex> lock(inflight_mu_);
+      for (auto& other : inflight_)
+        if (overlaps(entry, other)) deps.push_back(other.work);
+      self = inflight_.insert(inflight_.end(), std::move(entry));
+    }
+
+    auto task = [this, work, deps, self, fn = std::move(fn)] {
+      for (auto& d : deps) d->getFuture()->wait();  // earlier ops only: no cycles
+      std::exception_ptr error;
       try {
         fn();
-        work->succeed();
       } catch (...) {
-        work->fail(std::current_exception());
+        error = std::current_exception();
       }
+      // Leave the in-flight list before completing, so a caller woken by
+      // the future never waits on this op again.
+      forget(self);
+      // Completing a future runs its .then() callbacks in the completing
+      // thread, and PowerSGD's callbacks wait on new all-reduces. Run on a
+      // progress thread, such a callback would wait on work queued behind
+      // itself, forever. So completion happens on a thread of its own.
+      // ponytail: one short-lived thread per collective (~tens of us);
+      // a completion pool if collectives per second ever make it show.
+      std::thread([work, error] {
+        if (error) work->fail(error);
+        else work->succeed();
+      }).detach();
     };
     if (sync_) {
       task();
     } else {
+      Stream& st = *streams_[stream];
       {
-        std::lock_guard<std::mutex> lock(mu_);
-        queue_.push_back(std::move(task));
+        std::lock_guard<std::mutex> lock(st.mu);
+        st.queue.push_back(std::move(task));
       }
-      cv_.notify_one();
+      st.cv.notify_one();
     }
     return work;
   }
 
-  // Collectives run strictly in call order, which every rank shares, so
-  // ranks never disagree on which collective comes next.
-  void loop() {
-    for (;;) {
-      std::function<void()> task;
-      {
-        std::unique_lock<std::mutex> lock(mu_);
-        cv_.wait(lock, [this] { return stop_ || !queue_.empty(); });
-        if (queue_.empty()) return;  // stop_ and drained
-        task = std::move(queue_.front());
-        queue_.pop_front();
-      }
-      task();
-    }
+  void forget(std::list<InFlight>::iterator it) {
+    std::lock_guard<std::mutex> lock(inflight_mu_);
+    inflight_.erase(it);
   }
 
-  std::unique_ptr<ringlink::Communicator> comm_;
   bool sync_ = false;
-  std::thread worker_;
-  std::mutex mu_;
-  std::condition_variable cv_;
-  std::deque<std::function<void()>> queue_;
-  bool stop_ = false;
+  std::vector<std::unique_ptr<Stream>> streams_;
+  size_t next_allreduce_ = 0;
+  std::mutex inflight_mu_;
+  std::list<InFlight> inflight_;
 };
 
 c10::intrusive_ptr<c10d::Backend> create(const c10::intrusive_ptr<c10d::Store>& store, int64_t rank,
