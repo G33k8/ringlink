@@ -209,6 +209,7 @@ Options Options::from_env() {
   o.master_port = static_cast<uint16_t>(env_long("MASTER_PORT", 29500));
   o.job_id = static_cast<uint64_t>(env_long("RINGLINK_JOB_ID", 0));
   o.timeout = std::chrono::milliseconds(env_long("RINGLINK_TIMEOUT_MS", 30000));
+  o.connect_timeout = std::chrono::milliseconds(env_long("RINGLINK_CONNECT_TIMEOUT_MS", 60000));
   if (const char* a = std::getenv("RINGLINK_ALGO")) {
     std::string algo = a;
     if (algo == "ring") o.algorithm = Algorithm::ring;
@@ -222,7 +223,7 @@ Options Options::from_env() {
 }
 
 Transport::Transport(const Options& opts)
-    : rank_(opts.rank), world_(opts.world), timeout_(opts.timeout) {
+    : rank_(opts.rank), world_(opts.world), timeout_(opts.timeout), connect_timeout_(opts.connect_timeout) {
   if (world_ < 1 || rank_ < 0 || rank_ >= world_) {
     fail("invalid rank " + std::to_string(rank_) + " for world " + std::to_string(world_));
   }
@@ -249,7 +250,7 @@ Transport::~Transport() {
 // rank connects to every lower rank and accepts every higher one; both
 // sides exchange a Hello so a stray or mismatched process is refused.
 void Transport::connect_mesh(const Options& opts) {
-  auto deadline = Clock::now() + timeout_;
+  auto deadline = Clock::now() + connect_timeout_;
   int listener = make_listener(0);
   Hello me{kMagic, kVersion, opts.job_id, rank_, local_port(listener)};
   std::vector<Endpoint> table(world_);
@@ -343,6 +344,12 @@ void Transport::arm(int peer, uint32_t events) {
   armed_[peer] = events;
 }
 
+void Transport::abort() {
+  for (int fd : fds_) {
+    if (fd >= 0) shutdown(fd, SHUT_RDWR);
+  }
+}
+
 void Transport::send(int peer, uint32_t tag, const void* buf, size_t len) {
   sendrecv(peer, tag, buf, len, -1, 0, nullptr, 0);
 }
@@ -420,7 +427,7 @@ void Transport::sendrecv(int to, uint32_t stag, const void* sbuf, size_t slen,
           }
           if (got == recv_total) receiving = false;
         } else if (n == 0) {
-          fail("rank " + std::to_string(from) + " closed the connection");
+          fail("rank " + std::to_string(from) + " closed the connection (it exited or aborted after a failure)");
         } else if (errno != EAGAIN && errno != EINTR) {
           fail_errno("recv from rank " + std::to_string(from));
         }

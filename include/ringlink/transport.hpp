@@ -40,13 +40,17 @@ struct Options {
   std::string master_addr = "127.0.0.1";
   uint16_t master_port = 29500;
   uint64_t job_id = 0;  // ranks from different jobs refuse to connect
-  std::chrono::milliseconds timeout{30000};
+  std::chrono::milliseconds timeout{30000};  // per collective / message
+  // Rendezvous and mesh setup: ranks start at different times (containers,
+  // schedulers), so this is longer than a sensible per-collective deadline.
+  std::chrono::milliseconds connect_timeout{60000};
   Algorithm algorithm = Algorithm::automatic;
   size_t segment_bytes = 256 << 10;  // ring pipelining granularity
   std::string trace_path;            // non-empty: write a Chrome/Perfetto trace
 
   // Reads RANK, WORLD_SIZE, MASTER_ADDR, MASTER_PORT (same names as
-  // torchrun) plus RINGLINK_JOB_ID, RINGLINK_TIMEOUT_MS, RINGLINK_ALGO
+  // torchrun) plus RINGLINK_JOB_ID, RINGLINK_TIMEOUT_MS,
+  // RINGLINK_CONNECT_TIMEOUT_MS, RINGLINK_ALGO
   // (auto|ring|rd), RINGLINK_SEGMENT_BYTES and RINGLINK_TRACE.
   static Options from_env();
 };
@@ -72,6 +76,11 @@ class Transport {
   void sendrecv(int to, uint32_t stag, const void* sbuf, size_t slen,
                 int from, uint32_t rtag, void* rbuf, size_t rlen);
 
+  // Shuts every connection down. Peers blocked on this rank see the
+  // connection close at once instead of each waiting out its own deadline,
+  // so one rank's failure reaches the whole job in milliseconds.
+  void abort();
+
  private:
   void connect_mesh(const Options& opts);
   void arm(int peer, uint32_t events);
@@ -79,6 +88,7 @@ class Transport {
   int rank_;
   int world_;
   std::chrono::milliseconds timeout_;
+  std::chrono::milliseconds connect_timeout_;
   int epoll_fd_ = -1;
   std::vector<int> fds_;         // fds_[peer], -1 for self
   std::vector<uint32_t> armed_;  // epoll interest currently set per peer

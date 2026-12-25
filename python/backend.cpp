@@ -119,7 +119,9 @@ class ProcessGroupRinglink : public c10d::Backend {
       ringlink::Options o = ringlink::Options::from_env();
       o.rank = rank;
       o.world = size;
-      o.timeout = timeout;
+      // PyTorch's default process-group timeout is 30 minutes: a frozen
+      // rank would stall the job that long. RINGLINK_TIMEOUT_MS overrides it.
+      if (!std::getenv("RINGLINK_TIMEOUT_MS")) o.timeout = timeout;
       std::string key = "ringlink_rendezvous_" + std::to_string(i);
       if (rank == 0) {
         std::random_device rd;

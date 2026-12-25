@@ -219,6 +219,10 @@ uint32_t Communicator::make_tag(uint32_t seq, Collective op, DataType dt) {
   return (seq & 0xFFFFFF) << 8 | static_cast<uint32_t>(op) << 4 | static_cast<uint32_t>(dt);
 }
 
+// On any failure the communicator marks itself broken and aborts its
+// transport: stream positions are unknown, so continuing could mix data
+// from different collectives, and closing the sockets tells every neighbour
+// at once.
 template <typename F>
 void Communicator::run(Collective op, DataType dt, size_t count, F&& body) {
   if (broken_) throw Error("ringlink: communicator unusable after an earlier failure");
@@ -233,6 +237,7 @@ void Communicator::run(Collective op, DataType dt, size_t count, F&& body) {
   } catch (const MismatchError& e) {
     rec.state = Record::failed;
     broken_ = true;
+    t_.abort();
     std::string msg = "ringlink: rank " + std::to_string(rank()) + " is in " + describe(e.want_tag) +
                       " but rank " + std::to_string(e.peer) + " sent " + describe(e.got_tag);
     if (e.got_tag == e.want_tag) {
@@ -244,6 +249,7 @@ void Communicator::run(Collective op, DataType dt, size_t count, F&& body) {
   } catch (const Error& e) {
     rec.state = Record::failed;
     broken_ = true;
+    t_.abort();
     std::fprintf(stderr, "ringlink: rank %d failed in %s #%u: %s\n%s", rank(), to_string(op), seq,
                  e.what(), dump_history().c_str());
     throw;
