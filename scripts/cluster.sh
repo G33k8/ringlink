@@ -33,11 +33,21 @@ ENVS=()
 while IFS= read -r v; do ENVS+=(-e "$v"); done < <(env | grep '^RINGLINK_' || true)
 mkdir -p results
 
+# One degraded rank: SLOW_RANK=k with any of SLOW_RATE (its link rate),
+# SLOW_LOSS (packet loss on its sends), SLOW_CPUS (CPU quota, e.g. 0.25).
+# RTO_MIN (e.g. 5ms) lowers TCP's minimum retransmission timeout on every
+# rank (Linux default 200 ms).
 for r in $(seq $((N - 1)) -1 0); do
+  R_RATE=$RATE; R_LOSS=0%; R_CPU=()
+  if [ "${SLOW_RANK:-x}" = "$r" ]; then
+    R_RATE=${SLOW_RATE:-$RATE}; R_LOSS=${SLOW_LOSS:-0%}
+    [ -n "${SLOW_CPUS:-}" ] && R_CPU=(--cpus "$SLOW_CPUS")
+  fi
   docker run -d --name "rank$r" --hostname "rank$r" --network "$NET" \
     --cap-add NET_ADMIN --cpuset-cpus "$(( (r * CPR) % CORES ))-$(( (r * CPR) % CORES + CPR - 1 ))" -v "$PWD/results:/ringlink/results" \
     -e RANK="$r" -e WORLD_SIZE="$N" -e MASTER_ADDR=rank0 -e MASTER_PORT=29500 "${ENVS[@]}" \
-    "$IMAGE" sh -c "scripts/shape.sh $RATE $DELAY && $*" >/dev/null
+    "${R_CPU[@]}" -e RTO_MIN="${RTO_MIN:-}" \
+    "$IMAGE" sh -c "scripts/shape.sh $R_RATE $DELAY $R_LOSS && $*" >/dev/null
 done
 
 for r in $(seq 1 $((N - 1))); do

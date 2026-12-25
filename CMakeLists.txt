@@ -27,6 +27,9 @@ target_link_libraries(ringlink_pingpong ringlink)
 add_executable(ringlink_collective bench/collective.cpp)
 target_link_libraries(ringlink_collective ringlink)
 
+add_executable(ringlink_fault_probe bench/fault_probe.cpp)
+target_link_libraries(ringlink_fault_probe ringlink)
+
 include(CTest)
 if(BUILD_TESTING)
   find_package(GTest REQUIRED)

@@ -297,3 +297,32 @@ TEST(Trace, WritesChromeTraceJson) {
     EXPECT_NE(text.find("\"name\":\"reduce\""), std::string::npos);
   }
 }
+
+TEST(Abort, FailurePropagatesInsteadOfEachRankWaitingOutItsTimeout) {
+  // Rank 2 never joins the all-reduce. Rank 0 (receiving from rank 2) has a
+  // 300 ms deadline; rank 1 (receiving from rank 0) has 20 s. When rank 0
+  // gives up it aborts, so rank 1 must fail within a few hundred ms too.
+  uint16_t port = free_port();
+  std::vector<double> failed_after_ms(3, -1);
+  auto errors = run_world(3, [&](int r) {
+    Communicator c(options(r, 3, port, r == 0 ? 300 : 20000, Algorithm::ring));
+    if (r == 2) {
+      std::this_thread::sleep_for(std::chrono::seconds(2));
+      return;
+    }
+    std::vector<float> data(1 << 16, 1.f);
+    auto start = std::chrono::steady_clock::now();
+    try {
+      c.allreduce(data.data(), data.size(), DataType::f32, ReduceOp::sum);
+    } catch (...) {
+      failed_after_ms[r] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+      // Stay alive: only an explicit abort, not this rank exiting and
+      // closing its sockets, may tell rank 1.
+      std::this_thread::sleep_for(std::chrono::seconds(3));
+      throw;
+    }
+  });
+  ASSERT_TRUE(errors[0]);
+  ASSERT_TRUE(errors[1]);
+  EXPECT_LT(failed_after_ms[1], 1500) << "rank 1 waited for its own timeout";
+}

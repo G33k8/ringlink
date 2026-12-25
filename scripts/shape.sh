@@ -13,3 +13,8 @@ DEV=${DEV:-eth0}
 tc qdisc del dev "$DEV" root 2>/dev/null || true
 tc qdisc add dev "$DEV" root handle 1: tbf rate "$RATE" burst 32kb latency 50ms
 tc qdisc add dev "$DEV" parent 1:1 handle 10: netem delay "$DELAY" loss "$LOSS" limit 100000
+# Optional: a lower minimum TCP retransmission timeout on the cluster route.
+if [ -n "${RTO_MIN:-}" ]; then
+  ROUTE=$(ip route show dev "$DEV" | grep -v '^default' | head -1)
+  ip route change $ROUTE dev "$DEV" rto_min "$RTO_MIN"
+fi

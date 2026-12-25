@@ -41,8 +41,8 @@ int main(int argc, char** argv) {
     const CostModel& m = c.model();
     std::printf("# %s, %d ranks; model alpha=%.1fus beta=%.3fns/B gamma=%.3fns/B\n", op.c_str(), p,
                 m.alpha * 1e6, m.beta * 1e9, m.gamma * 1e9);
-    std::printf("%12s %10s %10s %10s %10s %10s %6s %12s\n", "bytes", "median_us", "p5_us", "p95_us",
-                "algbw_GBs", "busbw_GBs", "algo", "predicted_us");
+    std::printf("%12s %10s %10s %10s %10s %10s %10s %6s %12s\n", "bytes", "median_us", "p5_us", "p95_us",
+                "p99_us", "algbw_GBs", "busbw_GBs", "algo", "predicted_us");
     if (csv) std::fprintf(csv, "op,ranks,bytes,median_us,p5_us,p95_us,algbw_GBs,busbw_GBs,algo,predicted_us\n");
   }
 
@@ -72,8 +72,8 @@ int main(int argc, char** argv) {
       Algorithm a = op == "allreduce" ? c.choose(bytes) : Algorithm::ring;
       double pred = (a == Algorithm::recursive_doubling ? c.model().recursive_doubling(bytes, p)
                                                         : c.model().ring(bytes, p)) * 1e6;
-      std::printf("%12zu %10.1f %10.1f %10.1f %10.4f %10.4f %6s %12.1f\n", bytes, med, pct(0.05), pct(0.95),
-                  algbw, busbw, to_string(a), pred);
+      std::printf("%12zu %10.1f %10.1f %10.1f %10.1f %10.4f %10.4f %6s %12.1f\n", bytes, med, pct(0.05),
+                  pct(0.95), pct(0.99), algbw, busbw, to_string(a), pred);
       if (csv) {
         std::fprintf(csv, "%s,%d,%zu,%.1f,%.1f,%.1f,%.5f,%.5f,%s,%.1f\n", op.c_str(), p, bytes, med,
                      pct(0.05), pct(0.95), algbw, busbw, to_string(a), pred);

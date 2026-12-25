@@ -33,6 +33,7 @@ inline Options options(int rank, int world, uint16_t port, int timeout_ms = 1000
   o.world = world;
   o.master_port = port;
   o.timeout = std::chrono::milliseconds(timeout_ms);
+  o.connect_timeout = std::chrono::milliseconds(timeout_ms);
   return o;
 }
 

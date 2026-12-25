@@ -113,3 +113,17 @@ TEST(Transport, DifferentJobIsRefused) {
   });
   EXPECT_TRUE(errors[0]);
 }
+
+TEST(Transport, LateJoinerUsesConnectTimeoutNotMessageTimeout) {
+  // A short per-message deadline must not limit how long ranks may take to
+  // start: containers and schedulers start ranks seconds apart.
+  uint16_t port = free_port();
+  rethrow_first(run_world(2, [&](int r) {
+    Options o = options(r, 2, port, 200);
+    o.connect_timeout = std::chrono::milliseconds(5000);
+    if (r == 1) std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    Transport t(o);
+    uint32_t x = 7;
+    t.sendrecv(1 - r, 1, &x, 4, 1 - r, 1, &x, 4);
+  }));
+}
