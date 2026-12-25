@@ -23,7 +23,7 @@ there are. ringlink is that machinery.
 | M3b | Profile-driven optimization, head-to-head vs Gloo at 1 and 10 Gbit/s | done |
 | M4 | PyTorch backend, DDP training vs Gloo | done |
 | M5 | Async progress, communication/computation overlap | done |
-| M6 | Failure detection, slow and lossy links | |
+| M6 | Failure detection, slow and lossy links | done |
 | M7 | Real-cluster runs, write-up | |
 
 ## Architecture (M1)
@@ -75,6 +75,8 @@ naming the peer, never a hang.
 | Calibrate by pairwise ping-pong | Ring neighbour exchange | The ring loop pipelines and measured 10 µs on a 113 µs link. |
 | Two communication streams, round-robin by call count | One progress thread; streams chosen by tensor address | One thread serialised DDP's buckets and lost to Gloo by 4%. Addresses differ between ranks, call order does not. |
 | Complete futures off the progress thread | Complete inline | Inline completion runs user callbacks on the progress thread; PowerSGD's callbacks wait on new collectives and deadlocked it. |
+| Abort (shut down every socket) on the first failure | Let each rank time out | One rank's detection reaches the whole job in ~2 ms instead of one timeout per hop. |
+| Separate connect and per-collective timeouts | One timeout | A 2 s collective deadline killed startup of 8 containers that start ~4 s apart. |
 | Trusted-network threat model | TLS, peer auth | Same as NCCL and Gloo: training clusters run on a private network. Messages are still validated. |
 
 ## Collectives (M2)
@@ -462,6 +464,86 @@ order is fixed and both work:
 PowerSGD sends low-rank factors instead of full gradients: +57%
 throughput. Its accuracy after 40 steps is lower (30% vs 41%); compression
 with error feedback needs longer runs to judge.
+
+## Failures, slow nodes and lossy links (M6)
+
+### Failing fast, everywhere at once
+
+A collective that cannot finish must fail with an error, not hang. Three
+mechanisms:
+
+- **Deadlines.** Every wait is bounded by `RINGLINK_TIMEOUT_MS`. Startup
+  has its own, longer `RINGLINK_CONNECT_TIMEOUT_MS` (default 60 s): ranks
+  start seconds apart, and one setting for both made rank 0 give up on
+  slow-starting containers the first time this was tried. In the PyTorch
+  backend `RINGLINK_TIMEOUT_MS` overrides the process-group timeout, which
+  defaults to 30 minutes.
+- **Abort.** On any failure a communicator shuts down all its sockets.
+  Neighbours blocked on it see the connection close at once instead of
+  each waiting out its own deadline. A test gives rank 0 a 300 ms deadline
+  and rank 1 a 20 s one; rank 1 fails within milliseconds of rank 0 (and,
+  with the abort removed, waits for its own timeout; that version of the
+  test failed until the test kept rank 0 alive, because an exiting rank
+  closes its sockets anyway and hid the difference).
+- **Errors that name the problem:** the peer, the operation and sequence
+  number, and the flight-recorder history.
+
+`scripts/fault.sh MODE` runs an all-reduce loop on 8 ranks, injects a fault
+into rank 3 and records when each survivor noticed (timeout 2 s):
+
+| Fault | How it looks to the network | First survivor | All 7 survivors |
+| --- | --- | --- | --- |
+| `kill` (process dies) | kernel closes its sockets | 42 ms | **46 ms** |
+| `pause` (process frozen) | sockets stay open, nothing arrives | 2,020 ms | 2,022 ms |
+| `partition` (100% packet loss) | nothing arrives, nothing closes | 2,071 ms | 2,073 ms |
+
+A dead process is detected in tens of milliseconds. A frozen one or a
+partition can only be detected by a deadline, since nothing on the wire
+distinguishes "slow" from "gone". Once one rank notices, abort spreads it
+to everyone within ~2 ms. Recovery is then a restart from a checkpoint
+(e.g. `torchrun --max-restarts`); rebuilding the ring without the dead
+rank and continuing is future work.
+
+### One degraded rank
+
+8 ranks, 1 Gbit/s, 100 µs; one rank (rank 3) degraded via `SLOW_RANK`:
+
+| Condition | 64 KB median | 64 KB p99 | 16 MB median | 16 MB busbw |
+| --- | --- | --- | --- | --- |
+| Healthy | 1.65 ms | 2.55 ms | 322 ms | 0.091 GB/s |
+| Link at 250 Mbit/s | 3.15 ms | 3.65 ms | 999 ms | 0.029 GB/s |
+| CPU limited to 0.25 core | 1.68 ms | **34.9 ms** | 436 ms | 0.067 GB/s |
+
+- **A slow link sets the pace for everyone.** Every ring step waits for its
+  slowest link, so the job runs at roughly the slow link's speed (−68%).
+  Reordering the ring cannot help: every order passes through the slow
+  rank's link. Uneven chunk sizes cannot either: in a ring every chunk
+  crosses every link. The real bound is better than ring: the slow rank
+  only *needs* to send its own (p-1)/p share once, about half of what a
+  ring makes it send, so a slow-rank-aware algorithm could roughly halve
+  the damage. Not built; noted as the next step.
+- **A slow CPU mostly hurts the tail.** Medians barely move; the 0.25-core
+  quota throttles the process in bursts, and p99 jumps 14×.
+
+### Packet loss
+
+Loss on rank 3's link only:
+
+| Loss | 64 KB p99 | 4 MB median | 4 MB p99 |
+| --- | --- | --- | --- |
+| 0% | 2.66 ms | 67 ms | 74 ms |
+| 0.1% | 6.05 ms | 103 ms | 108 ms |
+| 1% | 10.5 ms | 144 ms | 361 ms |
+| 1%, `RTO_MIN=5ms` | 9.7 ms | 144 ms | 378 ms |
+
+0.1% loss on one link costs 50% on large all-reduces; 1% makes p99 5×
+worse. **Lowering TCP's minimum retransmission timeout from 200 ms to
+5 ms changed nothing**, which disproved the hypothesis going in: on a
+sub-millisecond link most losses are repaired by fast retransmit, not
+timeouts. The cost is congestion control (CUBIC) treating random loss
+as congestion and shrinking the window. The next experiment is BBR, which
+does not back off on random loss; the host has the module but loading it
+needs root (`sudo modprobe tcp_bbr`).
 
 ## Build and test
 
