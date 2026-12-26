@@ -13,6 +13,27 @@ all-reduce* instead passes chunks around a circle so every link is busy at
 once and each machine sends about twice its data, however many machines
 there are. ringlink is that machinery.
 
+## Highlights
+
+Measured on an emulated 8-node cluster (Docker, 1 Gbit/s links shaped with
+`tc netem`), against PyTorch's Gloo backend under identical conditions:
+
+- **7.5× lower latency than Gloo for small all-reduces**: a calibrated cost
+  model switches between ring and recursive doubling per call.
+- **Same bandwidth as Gloo for large ones** (both at the ceiling), and
+  **6% higher DDP training throughput** on CIFAR-10 with two
+  communication streams.
+- **22% shorter training steps** from overlapping communication with
+  backpropagation; **+57%** with PowerSGD compression.
+- **46 ms** for every surviving node to detect a crashed one.
+- Bugs found and fixed along the way: a deadlock with PowerSGD and
+  signed-overflow UB caught by UBSan (both now covered by tests), and a
+  calibration that measured the wrong thing (caught by checking the cost
+  model's predictions against measurements).
+
+Visual explainer: [`docs/index.html`](docs/index.html) (an animated ring
+all-reduce). Design and invariants: [`DESIGN.md`](DESIGN.md).
+
 ## Status
 
 | Milestone | What | State |
@@ -24,7 +45,7 @@ there are. ringlink is that machinery.
 | M4 | PyTorch backend, DDP training vs Gloo | done |
 | M5 | Async progress, communication/computation overlap | done |
 | M6 | Failure detection, slow and lossy links | done |
-| M7 | Real-cluster runs, write-up | |
+| M7 | Write-up, design doc, interactive visualization | done (real-machine reruns: todo) |
 
 ## Architecture (M1)
 
