@@ -1,0 +1,111 @@
+# ringlink design
+
+How the pieces fit, which invariants hold them together, and why each
+decision went the way it did. Measurements behind the decisions are in the
+README.
+
+## Layers
+
+```
+ PyTorch DDP / torch.distributed
+        │  c10d::Backend: allreduce, broadcast, allgather, barrier
+ ┌──────┴───────────────────────────────────────────────┐
+ │ python/backend.cpp                                    │
+ │  streams (RINGLINK_STREAMS, default 2), each:         │
+ │    progress thread + FIFO queue + Communicator        │
+ │  in-flight table (ordering per tensor)                │
+ │  completion threads (run user future callbacks)       │
+ └──────┬───────────────────────────────────────────────┘
+        │
+ ┌──────┴───────────────────────────────────────────────┐
+ │ Communicator (src/comm.cpp)                           │
+ │  ring reduce-scatter / all-gather, recursive doubling │
+ │  chained broadcast, barrier                           │
+ │  cost model (α, β, γ) → algorithm per call            │
+ │  tags (seq, op, dtype), flight recorder, abort        │
+ └──────┬───────────────────────────────────────────────┘
+        │ sendrecv(to, from)
+ ┌──────┴───────────────────────────────────────────────┐
+ │ Transport (src/transport.cpp)                         │
+ │  rendezvous via rank 0, full TCP mesh, handshake      │
+ │  framed messages, non-blocking sockets, epoll         │
+ └──────────────────────────────────────────────────────┘
+```
+
+Each layer only calls the one below it. The C++ core has no PyTorch
+dependency and is tested on its own (GoogleTest, sanitizers); the backend
+is a thin adapter tested through `torch.distributed`.
+
+## Wire format
+
+| Message | Layout |
+| --- | --- |
+| Hello (connect, both directions) | magic `RLNK`, protocol version, job id, rank, listening port |
+| Frame | 16-byte header {tag u32, reserved u32, length u64} + payload |
+
+The receiver always knows the tag and length it expects. A mismatching
+header is an error, and the wire length is never used to size an
+allocation. Integers are native-endian: the cluster is assumed homogeneous
+(stated non-goal: mixed-endian clusters).
+
+## Invariants
+
+1. **Every rank runs the same collectives in the same order.** This is the
+   contract of every collective library. ringlink checks it rather than
+   trusting it: frame tags carry (sequence number, operation, dtype) and
+   lengths encode counts, so a violation fails at the first exchanged
+   frame with both sides named.
+2. **Every rank makes the same algorithmic choices.** The algorithm for a
+   call depends only on (bytes, world size, cost model), and the cost model
+   is agreed across ranks by an all-reduce (max) at startup. Stream
+   assignment depends only on the call count. Nothing depends on timing or
+   memory addresses, which differ between ranks.
+3. **Ranks agree to the bit.** Each ring chunk is summed once along one
+   path, then copied; recursive-doubling partners compute a+b and b+a,
+   which IEEE arithmetic makes identical. DDP replicas therefore never
+   drift.
+4. **A stream runs its collectives strictly in submission order**, and an
+   operation touching a tensor that is still in flight on another stream
+   waits for it. Together these give PyTorch's in-order semantics with two
+   collectives on the wire at once.
+5. **No user code runs on a progress thread.** Futures complete on separate
+   threads, because PyTorch runs `.then()` callbacks on the completing
+   thread and some callbacks (PowerSGD's) wait on new collectives.
+6. **After any failure a communicator is dead.** Stream positions are
+   unknown, so it aborts (shuts down every socket, so neighbours fail too)
+   and refuses further work.
+
+## Decisions
+
+| Decision | Alternatives considered | Why | Evidence |
+| --- | --- | --- | --- |
+| `sendrecv` as the only data primitive | separate blocking send and recv | A ring step that sends then receives deadlocks once messages exceed socket buffers | Test: 8 MB both ways at once |
+| Level-triggered epoll, interest set per call | Edge-triggered | Simpler invariant (no drain-until-EAGAIN); the cost is noise next to a round trip | strace: 48 `epoll_wait` calls per benchmark run |
+| Header read before payload | One `readv` | A bad frame never touches the caller's buffer | Mismatch tests |
+| `TCP_NODELAY` | Nagle | Nagle delays small frames waiting for ACKs | Small-message latency |
+| Ring for large, recursive doubling for small, chosen per call by a calibrated α-β-γ model | Fixed thresholds | Adapts to the network; predictions can be checked | 4.2× at 1 KB; auto optimal at every measured size |
+| Calibrate α by pairwise ping-pong | Ring-exchange loop | The loop pipelines and measured 10 µs on a 113 µs link | M3 calibration bug |
+| 256 KB pipeline segments | 64 KB, 1 MB, none | Small: syscall cost; large: lost overlap | 10 Gbit/s sweep: 123 / 105 / 113 ms |
+| Two streams, round-robin by call count | One progress thread | One thread serialised DDP buckets and lost to Gloo by 4% | 2 streams: +6% over Gloo |
+| Complete futures off the progress thread | Inline | Inline deadlocked with PowerSGD | Regression test |
+| Abort on first failure | Each rank waits for its own deadline | Detection spreads in ~2 ms instead of one timeout per hop | Kill: all survivors in 46 ms |
+| Separate connect and collective timeouts | One timeout | Short collective deadlines broke container startup | Fault harness |
+| Trusted network, no TLS/auth | Authenticated peers | Same model as NCCL and Gloo; messages still validated | – |
+
+## Known limits
+
+- **CPU and TCP only.** No GPU tensors, RDMA or shared memory. Between
+  containers on one host a shared-memory path would bypass the emulated
+  network and invalidate the benchmarks, so it is deliberately absent.
+- **The kernel is the ceiling at high bandwidth.** At an emulated
+  10 Gbit/s, 96% of CPU time is kernel TCP copying; user-space changes
+  cannot fix that, only more cores, more connections or fewer bytes.
+- **A single slow link paces the whole ring.** A slow-rank-aware
+  algorithm could roughly halve the damage (the slow rank must only send
+  its own share once); not built.
+- **Collectives issued from callbacks in nondeterministic order** (PowerSGD
+  with several buckets) are detected, not fixed. Ordering such collectives
+  by a logical id rather than arrival order would fix it; Gloo fails the
+  same way, less legibly.
+- **No elastic membership.** A failure ends the communicator; recovery is a
+  restart from a checkpoint.
