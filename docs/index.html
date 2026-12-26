@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ringlink: how distributed training averages gradients</title>
+<style>
+  :root {
+    --ink: #1d232b; --muted: #5d6673; --line: #d9dde3; --bg: #fbfbf9; --card: #fff;
+    --accent: #1f6feb; --good: #1a7f37; --warn: #b35900;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 48px 20px 80px; }
+  h1 { font-size: 2.1rem; line-height: 1.2; margin: 0 0 8px; letter-spacing: -0.02em; }
+  h2 { font-size: 1.35rem; margin: 56px 0 8px; }
+  p { margin: 0 0 14px; }
+  .lede { font-size: 1.12rem; color: var(--muted); max-width: 680px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px; margin: 18px 0; }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 10px; }
+  button { font: inherit; border: 1px solid var(--line); background: #fff; border-radius: 8px;
+    padding: 6px 14px; cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:focus-visible, input:focus-visible { outline: 3px solid #9ec2ff; outline-offset: 2px; }
+  label { color: var(--muted); }
+  .phase { font-weight: 600; }
+  .caption { color: var(--muted); min-height: 3.2em; }
+  svg { width: 100%; height: auto; display: block; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+  .stat { border: 1px solid var(--line); border-radius: 10px; padding: 14px; background: #fff; }
+  .stat b { display: block; font-size: 1.6rem; letter-spacing: -0.02em; }
+  .stat span { color: var(--muted); font-size: 0.92rem; }
+  .bars { display: grid; grid-template-columns: 140px 1fr 90px; gap: 6px 12px; align-items: center; }
+  .bar { height: 18px; border-radius: 4px; background: var(--accent); }
+  .bar.gloo { background: #9aa4b2; }
+  .num { font-variant-numeric: tabular-nums; text-align: right; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; }
+  .note { font-size: 0.92rem; color: var(--muted); }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>ringlink</h1>
+  <p class="lede">A collective communication library in C++: the part of distributed
+    training that averages gradients across machines. Built from TCP sockets up,
+    plugged into PyTorch, and measured against Gloo.</p>
+
+  <div class="stats" aria-label="Headline results">
+    <div class="stat"><b>7.5×</b><span>faster than Gloo for small all-reduces (8 nodes)</span></div>
+    <div class="stat"><b>+6%</b><span>DDP training throughput vs Gloo (CIFAR-10, 8 nodes)</span></div>
+    <div class="stat"><b>−22%</b><span>step time from overlapping communication with backprop</span></div>
+    <div class="stat"><b>46 ms</b><span>for all survivors to detect a crashed node</span></div>
+  </div>
+
+  <h2>The problem</h2>
+  <p>In data-parallel training every machine holds a copy of the model and trains on
+    different data. After each step the machines must average their gradients so the
+    copies stay identical. That operation is called <em>all-reduce</em>.</p>
+  <p>The obvious way is to send everything to one machine. Its network link then
+    carries everyone's data while the other links sit idle:</p>
+
+  <div class="card">
+    <div class="controls">
+      <label for="n-naive">Machines: <output id="n-naive-out">8</output></label>
+      <input id="n-naive" type="range" min="3" max="16" value="8">
+    </div>
+    <div class="bars" id="naive-bars"></div>
+    <p class="note">Data through the busiest link to all-reduce 100 MB of gradients.
+      The naive approach grows with the number of machines; the ring does not.</p>
+  </div>
+
+  <h2>Ring all-reduce, step by step</h2>
+  <p>Arrange the machines in a circle and cut each one's gradients into one chunk per
+    machine. <strong>Reduce-scatter:</strong> every machine sends one chunk to its right
+    neighbour and adds the chunk arriving from its left. After N−1 steps each machine
+    holds one chunk fully summed. <strong>All-gather:</strong> the finished chunks travel
+    round the circle for N−1 more steps until everyone has all of them.</p>
+
+  <div class="card">
+    <div class="controls">
+      <button class="primary" id="play">Play</button>
+      <button id="step">Step</button>
+      <button id="reset">Reset</button>
+      <label for="n-ring">Machines: <output id="n-ring-out">4</output></label>
+      <input id="n-ring" type="range" min="3" max="8" value="4">
+    </div>
+    <p><span class="phase" id="phase"></span></p>
+    <svg id="ring" viewBox="0 0 640 460" role="img" aria-labelledby="ring-desc">
+      <desc id="ring-desc">Machines on a circle, each with one coloured box per chunk.
+        A box fills as more machines' contributions are added to it.</desc>
+    </svg>
+    <p class="caption" id="caption" aria-live="polite"></p>
+    <p class="note">Each box is one chunk of a machine's gradients; its fill shows how many
+      machines' contributions it holds. Every link carries one chunk per step, so all links
+      are busy at once, and each machine sends 2(N−1)/N of its data in total, however many
+      machines there are. That is the minimum possible.</p>
+  </div>
+
+  <h2>Small messages: pick a different algorithm</h2>
+  <p>The ring needs 2(N−1) steps in sequence, and every step pays the network's
+    latency. For small messages that latency is all there is. <em>Recursive
+    doubling</em> needs only log₂N steps: machines swap everything with a partner
+    whose id differs in one bit. ringlink measures the network at startup and picks
+    the cheaper algorithm for each call from a cost model.</p>
+  <div class="card">
+    <p><strong>1 KB all-reduce, 8 machines, 1 Gbit/s links</strong></p>
+    <div class="bars" id="small-bars"></div>
+    <p class="note">Gloo, PyTorch's CPU backend, uses a ring for every size.</p>
+  </div>
+
+  <h2>Results</h2>
+  <div class="card">
+    <table>
+      <thead><tr><th>Measurement (8 nodes, emulated 1 Gbit/s)</th><th>Gloo</th><th>ringlink</th></tr></thead>
+      <tbody>
+        <tr><td>All-reduce, 1 KB</td><td>3.64 ms</td><td>0.47 ms</td></tr>
+        <tr><td>All-reduce, 64 KB</td><td>3.75 ms</td><td>1.63 ms</td></tr>
+        <tr><td>All-reduce, 16 MB</td><td>325 ms</td><td>271 ms</td></tr>
+        <tr><td>DDP training, CIFAR-10, 1 MB buckets (images/s)</td><td>984</td><td>1,044</td></tr>
+        <tr><td>DDP + PowerSGD compression, default buckets (images/s)</td><td>1,299</td><td>1,366</td></tr>
+      </tbody>
+    </table>
+    <p class="note">Docker containers with shaped links (tc netem), one or two cores per node.
+      Medians of repeated runs; full methodology, raw numbers and the experiments that
+      did not work are in the <a href="https://github.com/G33k8/ringlink">README</a>.</p>
+  </div>
+</main>
+
+<script>
+const PALETTE = ["#1f6feb", "#d1242f", "#1a7f37", "#bf8700", "#8250df", "#0a7ea4", "#cf5a00", "#57606a"];
+const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+// --- naive vs ring --------------------------------------------------------
+function renderNaive() {
+  const n = +document.getElementById("n-naive").value;
+  document.getElementById("n-naive-out").textContent = n;
+  const naive = (n - 1) * 100, ring = 2 * (n - 1) / n * 100;
+  const max = 15 * 100;
+  document.getElementById("naive-bars").innerHTML = [
+    ["Send to one machine", naive, "bar gloo"],
+    ["Ring", ring, "bar"],
+  ].map(([label, mb, cls]) =>
+    `<span>${label}</span><div class="${cls}" style="width:${Math.max(2, mb / max * 100)}%"></div>` +
+    `<span class="num">${Math.round(mb)} MB</span>`).join("");
+}
+document.getElementById("n-naive").addEventListener("input", renderNaive);
+renderNaive();
+
+// --- small message bars ---------------------------------------------------
+document.getElementById("small-bars").innerHTML = [
+  ["Gloo (ring)", 3.64, "bar gloo"], ["ringlink (auto)", 0.47, "bar"],
+].map(([label, ms, cls]) =>
+  `<span>${label}</span><div class="${cls}" style="width:${ms / 3.64 * 100}%"></div>` +
+  `<span class="num">${ms.toFixed(2)} ms</span>`).join("");
+
+// --- ring animation -------------------------------------------------------
+// state[r][c] = bitmask of the machines whose contribution chunk c on
+// machine r holds. The same indexing as src/comm.cpp.
+const svg = document.getElementById("ring");
+const NS = "http://www.w3.org/2000/svg";
+let n, state, stepIndex, playing = false, animating = false;
+
+const mod = (a, m) => ((a % m) + m) % m;
+const popcount = x => { let c = 0; while (x) { c += x & 1; x >>= 1; } return c; };
+const center = { x: 320, y: 230 }, radius = 150;
+const pos = r => {
+  const a = -Math.PI / 2 + 2 * Math.PI * r / n;
+  return { x: center.x + radius * Math.cos(a), y: center.y + radius * Math.sin(a) };
+};
+
+function reset() {
+  n = +document.getElementById("n-ring").value;
+  document.getElementById("n-ring-out").textContent = n;
+  state = Array.from({ length: n }, (_, r) => Array.from({ length: n }, () => 1 << r));
+  stepIndex = 0;
+  stop();
+  draw();
+}
+
+// Which chunk each machine sends at the current step.
+function sends(s) {
+  const reduce = s < n - 1;
+  const k = reduce ? s : s - (n - 1);
+  return Array.from({ length: n }, (_, r) => reduce ? mod(r - k - 1, n) : mod(r - k, n));
+}
+
+function apply(s) {
+  const out = sends(s), next = state.map(row => row.slice());
+  for (let r = 0; r < n; r++) {
+    const right = (r + 1) % n, c = out[r];
+    next[right][c] = s < n - 1 ? (state[right][c] | state[r][c]) : state[r][c];
+  }
+  state = next;
+}
+
+function el(tag, attrs, parent = svg) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  parent.appendChild(e);
+  return e;
+}
+
+function draw() {
+  svg.querySelectorAll(":not(desc)").forEach(e => e.remove());
+  el("circle", { cx: center.x, cy: center.y, r: radius, fill: "none", stroke: "#d9dde3", "stroke-width": 2 });
+  const full = (1 << n) - 1, boxW = Math.min(20, 120 / n), boxH = 34;
+  for (let r = 0; r < n; r++) {
+    const p = pos(r);
+    el("circle", { cx: p.x, cy: p.y, r: 22, fill: "#fff", stroke: "#1d232b", "stroke-width": 2 });
+    el("text", { x: p.x, y: p.y + 5, "text-anchor": "middle", "font-size": 15, "font-weight": 600 }).textContent = r;
+    // chunk boxes, placed outward from the circle
+    const dx = p.x - center.x, dy = p.y - center.y, d = Math.hypot(dx, dy);
+    const bx = p.x + dx / d * 62 - n * boxW / 2, by = p.y + dy / d * 50 - boxH / 2;
+    for (let c = 0; c < n; c++) {
+      const x = bx + c * boxW, filled = popcount(state[r][c]) / n;
+      el("rect", { x, y: by, width: boxW - 3, height: boxH, rx: 3, fill: "#fff", stroke: PALETTE[c], "stroke-width": 1.5 });
+      el("rect", { x, y: by + boxH * (1 - filled), width: boxW - 3, height: boxH * filled, rx: 3,
+        fill: PALETTE[c], opacity: state[r][c] === full ? 1 : 0.55 });
+    }
+  }
+  const total = 2 * (n - 1);
+  const phase = stepIndex === 0 ? "Start" : stepIndex >= total ? "Done" :
+    stepIndex <= n - 1 ? "Reduce-scatter" : "All-gather";
+  document.getElementById("phase").textContent = `${phase} · step ${stepIndex} of ${total}`;
+  document.getElementById("caption").textContent =
+    stepIndex === 0 ? "Each machine starts with only its own gradients: every box holds one contribution." :
+    stepIndex < n - 1 ? "Each machine sends one chunk right and adds the chunk arriving from the left." :
+    stepIndex === n - 1 ? "Reduce-scatter done: every machine holds one fully summed chunk (solid box)." :
+    stepIndex < total ? "Finished chunks travel round the ring, replacing the partial ones." :
+    `Every machine has every chunk fully summed. Each sent ${total} chunks of size 1/${n}: ${(total / n).toFixed(2)}× its data.`;
+  document.getElementById("step").disabled = stepIndex >= total;
+}
+
+function step() {
+  if (animating || stepIndex >= 2 * (n - 1)) return Promise.resolve();
+  const out = sends(stepIndex), boxW = Math.min(20, 120 / n);
+  const movers = out.map((c, r) => {
+    const p = pos(r);
+    return { c, from: p, to: pos((r + 1) % n),
+      e: el("rect", { x: p.x - boxW / 2, y: p.y - 12, width: boxW, height: 24, rx: 3, fill: PALETTE[c] }) };
+  });
+  animating = true;
+  const finish = () => { apply(stepIndex); stepIndex++; animating = false; draw(); };
+  if (reduceMotion) { finish(); return Promise.resolve(); }
+  return new Promise(resolve => {
+    const start = performance.now(), dur = 650;
+    const frame = now => {
+      const t = Math.min(1, (now - start) / dur), e = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+      for (const m of movers) {
+        m.e.setAttribute("x", m.from.x + (m.to.x - m.from.x) * e - boxW / 2);
+        m.e.setAttribute("y", m.from.y + (m.to.y - m.from.y) * e - 12);
+      }
+      if (t < 1) requestAnimationFrame(frame); else { finish(); resolve(); }
+    };
+    requestAnimationFrame(frame);
+  });
+}
+
+async function play() {
+  if (stepIndex >= 2 * (n - 1)) reset();
+  playing = true;
+  document.getElementById("play").textContent = "Pause";
+  while (playing && stepIndex < 2 * (n - 1)) {
+    await step();
+    await new Promise(r => setTimeout(r, reduceMotion ? 900 : 350));
+  }
+  stop();
+}
+function stop() { playing = false; document.getElementById("play").textContent = "Play"; }
+
+document.getElementById("play").addEventListener("click", () => playing ? stop() : play());
+document.getElementById("step").addEventListener("click", () => { stop(); step(); });
+document.getElementById("reset").addEventListener("click", reset);
+document.getElementById("n-ring").addEventListener("input", reset);
+reset();
+</script>
+</body>
+</html>
