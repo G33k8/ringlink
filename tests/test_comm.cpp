@@ -326,3 +326,32 @@ TEST(Abort, FailurePropagatesInsteadOfEachRankWaitingOutItsTimeout) {
   ASSERT_TRUE(errors[1]);
   EXPECT_LT(failed_after_ms[1], 1500) << "rank 1 waited for its own timeout";
 }
+
+TEST(Allreduce, MaxAndMinPropagateNaNOnEveryRank) {
+  // Like torch.max: a NaN anywhere wins. std::max alone keeps or drops it
+  // depending on argument order, so doubling partners could disagree.
+  for (Algorithm algo : {Algorithm::ring, Algorithm::recursive_doubling}) {
+    for (ReduceOp op : {ReduceOp::max, ReduceOp::min}) {
+      uint16_t port = free_port();
+      rethrow_first(run_world(4, [&](int r) {
+        Communicator c(options(r, 4, port, 10000, algo));
+        std::vector<float> data(8, static_cast<float>(r));
+        if (r == 2) data[3] = NAN;
+        c.allreduce(data.data(), data.size(), DataType::f32, op);
+        ASSERT_TRUE(std::isnan(data[3])) << to_string(algo);
+        ASSERT_EQ(data[0], op == ReduceOp::max ? 3.f : 0.f);
+      }));
+    }
+  }
+}
+
+TEST(Broadcast, BadRootFailsTheCallButNotTheCommunicator) {
+  uint16_t port = free_port();
+  rethrow_first(run_world(2, [&](int r) {
+    Communicator c(options(r, 2, port));
+    float x = 1.f;
+    EXPECT_THROW(c.broadcast(&x, 1, DataType::f32, 5), Error);
+    c.allreduce(&x, 1, DataType::f32, ReduceOp::sum);  // still usable
+    ASSERT_EQ(x, 2.f);
+  }));
+}

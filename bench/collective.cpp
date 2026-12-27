@@ -46,11 +46,12 @@ int main(int argc, char** argv) {
     if (csv) std::fprintf(csv, "op,ranks,bytes,median_us,p5_us,p95_us,algbw_GBs,busbw_GBs,algo,predicted_us\n");
   }
 
-  for (size_t bytes = 1024; bytes <= max_bytes; bytes *= 4) {
-    size_t count = bytes / 4;
-    // bytes is the full buffer each rank ends with; per-rank input slices
-    // for allgather / reduce_scatter are bytes / p.
+  for (size_t nominal = 1024; nominal <= max_bytes; nominal *= 4) {
+    size_t count = nominal / 4;
+    // For allgather / reduce_scatter each rank contributes a slice of
+    // count / p; report what actually moved when p does not divide count.
     size_t slice = count / static_cast<size_t>(p);
+    size_t bytes = op == "allreduce" || op == "broadcast" ? nominal : slice * p * 4;
     int iters = static_cast<int>(std::clamp<size_t>((512u << 20) / bytes, 5, 200));
     std::vector<double> times;
     for (int i = -2; i < iters; ++i) {

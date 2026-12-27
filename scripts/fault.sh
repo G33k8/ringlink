@@ -20,6 +20,8 @@ for _ in $(seq 600); do
   sleep 0.2
 done
 sleep 5
+# Stamped before the docker CLI call, so reported times include docker's own
+# latency (tens of ms): they are upper bounds on detection time.
 INJECT=$(date +%s%6N)
 case $MODE in
   kill) docker kill "rank$VICTIM" >/dev/null ;;
@@ -29,7 +31,7 @@ case $MODE in
 esac
 # Wait until every survivor has reported (or 30 s).
 for _ in $(seq 300); do
-  [ "$(ls results/fault_rank*.txt 2>/dev/null | grep -vc "rank$VICTIM.txt")" -ge $((N - 1)) ] && break
+  [ "$(ls results/fault_rank*.txt 2>/dev/null | grep -vc "/fault_rank$VICTIM.txt")" -ge $((N - 1)) ] && break
   sleep 0.1
 done
 docker rm -f "rank$VICTIM" >/dev/null 2>&1 || true
@@ -39,7 +41,7 @@ import glob, sys
 inject, victim, mode = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 times = []
 for p in sorted(glob.glob("results/fault_rank*.txt")):
-    if p.endswith(f"rank{victim}.txt"):
+    if p.endswith(f"/fault_rank{victim}.txt"):
         continue
     t, msg = open(p).read().split(" ", 1)
     times.append((int(t) - inject) / 1000)

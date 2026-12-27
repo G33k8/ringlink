@@ -131,7 +131,25 @@ def concurrent(rank, world, port):
     dist.destroy_process_group()
 
 
+def rendezvous_host(rank, world, port):
+    # MASTER_ADDR names the store's host, not necessarily ringlink's rank 0:
+    # point it somewhere unreachable and use a subgroup without global
+    # rank 0. Rendezvous must use the host rank 0 published in the store.
+    os.environ["MASTER_ADDR"] = "192.0.2.1"  # TEST-NET-1, never routable
+    os.environ["RINGLINK_CONNECT_TIMEOUT_MS"] = "5000"
+    dist.init_process_group("ringlink", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world)
+    sub = dist.new_group([1, 2])
+    if rank in (1, 2):
+        t = torch.ones(10)
+        dist.all_reduce(t, group=sub)
+        assert torch.all(t == 2)
+    dist.barrier()
+    dist.destroy_process_group()
+
+
 def main():
+    mp.spawn(rendezvous_host, args=(WORLD, free_port()), nprocs=WORLD)
+    print("rendezvous via store host, subgroup: ok")
     mp.spawn(powersgd, args=(WORLD, free_port()), nprocs=WORLD)
     print("powersgd hook: ok")
     mp.spawn(concurrent, args=(WORLD, free_port()), nprocs=WORLD)

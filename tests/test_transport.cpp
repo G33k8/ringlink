@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdint>
 #include <numeric>
 #include <vector>
@@ -126,4 +127,38 @@ TEST(Transport, LateJoinerUsesConnectTimeoutNotMessageTimeout) {
     uint32_t x = 7;
     t.sendrecv(1 - r, 1, &x, 4, 1 - r, 1, &x, 4);
   }));
+}
+
+TEST(Transport, ResetOnAnUnrelatedConnectionDoesNotDefeatTheDeadline) {
+  // Rank 2 exits holding unread data from rank 0, so its kernel resets that
+  // connection. Rank 0 then waits on rank 1, which stays connected but
+  // silent. The wait must time out after ~500 ms: a hangup on the unused
+  // connection to rank 2 must neither spin the loop nor stop the deadline
+  // from firing. (Found in review: it spun until rank 1 exited, ~4.8 s.)
+  uint16_t port = free_port();
+  std::atomic<bool> done{false};
+  double waited_ms = -1;
+  auto errors = run_world(3, [&](int r) {
+    Transport t(options(r, 3, port, 500));
+    if (r == 0) {
+      std::vector<char> b(1000);
+      t.send(2, 1, b.data(), b.size());
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));  // let the reset arrive
+      auto start = std::chrono::steady_clock::now();
+      try {
+        char x;
+        t.recv(1, 1, &x, 1);
+      } catch (...) {
+        waited_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        done = true;
+        throw;
+      }
+    } else if (r == 1) {
+      for (int i = 0; i < 50 && !done; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  });
+  ASSERT_TRUE(errors[0]);
+  EXPECT_LT(waited_ms, 1500);
 }

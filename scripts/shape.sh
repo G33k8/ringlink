@@ -1,8 +1,9 @@
 #!/bin/sh
 # Shapes this container's outgoing traffic: a token bucket caps the rate,
 # netem underneath adds delay. Every node shapes its own egress, so each
-# direction of every link is limited. (netem only touches egress; slowing a
-# single node's *incoming* traffic needs an ifb device, added with M6.)
+# direction of every link is limited. netem only touches egress, so a
+# single degraded node (cluster.sh SLOW_*) is slowed on its sends only;
+# shaping its incoming traffic would need an ifb device (not done).
 #
 # Usage: shape.sh RATE DELAY [LOSS]   e.g. shape.sh 1gbit 100us 0%
 set -eu
