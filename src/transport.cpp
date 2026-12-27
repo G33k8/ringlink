@@ -6,7 +6,6 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
-#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -14,6 +13,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
+#include <climits>
 #include <cstring>
 #include <thread>
 
@@ -54,7 +54,7 @@ struct Endpoint {
 
 int ms_left(Clock::time_point deadline) {
   auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
-  return static_cast<int>(std::max<int64_t>(0, left.count()));
+  return static_cast<int>(std::clamp<int64_t>(left.count(), 0, INT_MAX));
 }
 
 void set_nonblocking(int fd) {
@@ -112,8 +112,13 @@ int make_listener(uint16_t port) {
     close(fd);
     fail_errno("bind port " + std::to_string(port));
   }
-  if (listen(fd, 128) < 0) fail_errno("listen");
-  set_nonblocking(fd);
+  try {
+    if (listen(fd, 128) < 0) fail_errno("listen");
+    set_nonblocking(fd);
+  } catch (...) {
+    close(fd);
+    throw;
+  }
   return fd;
 }
 
@@ -138,6 +143,16 @@ int accept_one(int listen_fd, Clock::time_point deadline, uint32_t* peer_ip) {
   }
 }
 
+// Retrying connect() to a local ephemeral port that nobody listens on yet
+// can make TCP connect a socket to itself (simultaneous open). Detect it.
+bool connected_to_self(int fd) {
+  sockaddr_in local{}, peer{};
+  socklen_t a = sizeof local, b = sizeof peer;
+  return getsockname(fd, reinterpret_cast<sockaddr*>(&local), &a) == 0 &&
+         getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &b) == 0 &&
+         local.sin_port == peer.sin_port && local.sin_addr.s_addr == peer.sin_addr.s_addr;
+}
+
 // Connects, retrying while the other side is not listening yet.
 int connect_retry(const std::string& host, uint16_t port, Clock::time_point deadline) {
   addrinfo hints{};
@@ -148,11 +163,12 @@ int connect_retry(const std::string& host, uint16_t port, Clock::time_point dead
     int rc = getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res);
     if (rc == 0) {
       int fd = socket(AF_INET, SOCK_STREAM, 0);
-      if (fd < 0) {
+      int flags = fd < 0 ? -1 : fcntl(fd, F_GETFL, 0);
+      if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        if (fd >= 0) close(fd);
         freeaddrinfo(res);
         fail_errno("socket");
       }
-      set_nonblocking(fd);
       int err = 0;
       if (connect(fd, res->ai_addr, res->ai_addrlen) < 0) {
         err = errno;
@@ -167,7 +183,7 @@ int connect_retry(const std::string& host, uint16_t port, Clock::time_point dead
         }
       }
       freeaddrinfo(res);
-      if (err == 0) return fd;
+      if (err == 0 && !connected_to_self(fd)) return fd;
       close(fd);
     }
     if (Clock::now() >= deadline) {
@@ -210,14 +226,16 @@ Options Options::from_env() {
   o.job_id = static_cast<uint64_t>(env_long("RINGLINK_JOB_ID", 0));
   o.timeout = std::chrono::milliseconds(env_long("RINGLINK_TIMEOUT_MS", 30000));
   o.connect_timeout = std::chrono::milliseconds(env_long("RINGLINK_CONNECT_TIMEOUT_MS", 60000));
+  if (o.timeout.count() <= 0 || o.connect_timeout.count() <= 0) fail("timeouts must be positive");
   if (const char* a = std::getenv("RINGLINK_ALGO")) {
     std::string algo = a;
     if (algo == "ring") o.algorithm = Algorithm::ring;
     else if (algo == "rd") o.algorithm = Algorithm::recursive_doubling;
     else if (algo != "auto") fail("RINGLINK_ALGO must be auto, ring or rd, not " + algo);
   }
-  o.segment_bytes = static_cast<size_t>(env_long("RINGLINK_SEGMENT_BYTES", static_cast<long>(o.segment_bytes)));
-  if (o.segment_bytes == 0) fail("RINGLINK_SEGMENT_BYTES must be positive");
+  long segment = env_long("RINGLINK_SEGMENT_BYTES", static_cast<long>(o.segment_bytes));
+  if (segment <= 0) fail("RINGLINK_SEGMENT_BYTES must be positive");
+  o.segment_bytes = static_cast<size_t>(segment);
   if (const char* t = std::getenv("RINGLINK_TRACE")) o.trace_path = t;
   return o;
 }
@@ -228,21 +246,16 @@ Transport::Transport(const Options& opts)
     fail("invalid rank " + std::to_string(rank_) + " for world " + std::to_string(world_));
   }
   fds_.assign(world_, -1);
-  armed_.assign(world_, 0);
-  epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
-  if (epoll_fd_ < 0) fail_errno("epoll_create1");
   try {
     if (world_ > 1) connect_mesh(opts);
   } catch (...) {
     for (int fd : fds_) if (fd >= 0) close(fd);
-    close(epoll_fd_);
     throw;
   }
 }
 
 Transport::~Transport() {
   for (int fd : fds_) if (fd >= 0) close(fd);
-  close(epoll_fd_);
 }
 
 // Rendezvous then mesh. Every rank opens a listener on an ephemeral port and
@@ -324,24 +337,9 @@ void Transport::connect_mesh(const Options& opts) {
   }
   close(listener);
 
-  for (int peer = 0; peer < world_; ++peer) {
-    if (fds_[peer] < 0) continue;
-    set_nodelay(fds_[peer]);
-    epoll_event ev{};
-    ev.data.u32 = static_cast<uint32_t>(peer);
-    if (epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fds_[peer], &ev) < 0) fail_errno("epoll_ctl");
+  for (int fd : fds_) {
+    if (fd >= 0) set_nodelay(fd);
   }
-}
-
-// epoll is level-triggered, so interest must match what is still pending:
-// a finished send left armed for EPOLLOUT would wake epoll_wait forever.
-void Transport::arm(int peer, uint32_t events) {
-  if (armed_[peer] == events) return;
-  epoll_event ev{};
-  ev.events = events;
-  ev.data.u32 = static_cast<uint32_t>(peer);
-  if (epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fds_[peer], &ev) < 0) fail_errno("epoll_ctl");
-  armed_[peer] = events;
 }
 
 void Transport::abort() {
@@ -373,7 +371,7 @@ void Transport::sendrecv(int to, uint32_t stag, const void* sbuf, size_t slen,
   size_t got = 0, recv_total = sizeof rhdr + rlen;
   auto deadline = Clock::now() + timeout_;
 
-  try {
+  {
     while (sending || receiving) {
       bool progressed = false;
 
@@ -435,29 +433,29 @@ void Transport::sendrecv(int to, uint32_t stag, const void* sbuf, size_t slen,
 
       if (progressed || !(sending || receiving)) continue;
 
-      // Nothing moved: sleep in epoll until a socket is ready.
-      if (to == from) {
-        arm(to, (sending ? EPOLLOUT : 0u) | (receiving ? EPOLLIN : 0u));
+      // Nothing moved: sleep until one of *this call's* sockets is ready.
+      // Only those sockets are watched, so a hangup on some other peer's
+      // connection cannot wake this loop. (The first version kept every
+      // peer in one epoll set; level-triggered epoll reports hangups even
+      // on sockets with no interest set, and a reset connection to an
+      // uninvolved rank made this loop spin and never reach its deadline.)
+      pollfd pfds[2];
+      nfds_t n = 0;
+      if (to != -1 && to == from) {
+        pfds[n++] = {fds_[to], static_cast<short>((sending ? POLLOUT : 0) | (receiving ? POLLIN : 0)), 0};
       } else {
-        if (to != -1) arm(to, sending ? EPOLLOUT : 0u);
-        if (from != -1) arm(from, receiving ? EPOLLIN : 0u);
+        if (sending) pfds[n++] = {fds_[to], POLLOUT, 0};
+        if (receiving) pfds[n++] = {fds_[from], POLLIN, 0};
       }
-      epoll_event evs[2];
-      int n = epoll_wait(epoll_fd_, evs, 2, ms_left(deadline));
-      if (n == 0) {
+      int ready = poll(pfds, n, ms_left(deadline));
+      if (ready < 0 && errno != EINTR) fail_errno("poll");
+      if (ready == 0 || Clock::now() >= deadline) {
         fail("timed out after " + std::to_string(timeout_.count()) + " ms (send to " +
              std::to_string(to) + ", recv from " + std::to_string(from) + ")");
       }
-      if (n < 0 && errno != EINTR) fail_errno("epoll_wait");
       // Hangup/error events fall through: the next send/recv reports them.
     }
-  } catch (...) {
-    if (to != -1) arm(to, 0);
-    if (from != -1) arm(from, 0);
-    throw;
   }
-  if (to != -1) arm(to, 0);
-  if (from != -1) arm(from, 0);
 }
 
 }  // namespace ringlink

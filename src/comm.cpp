@@ -28,11 +28,13 @@ void reduce_typed(T* dst, const T* src, size_t n, ReduceOp op) {
         for (size_t i = 0; i < n; ++i) dst[i] += src[i];
       }
       break;
+    // NaN wins, as in torch.max; std::max alone would keep or drop it
+    // depending on argument order, so ranks could disagree.
     case ReduceOp::max:
-      for (size_t i = 0; i < n; ++i) dst[i] = std::max(dst[i], src[i]);
+      for (size_t i = 0; i < n; ++i) dst[i] = dst[i] != dst[i] ? dst[i] : src[i] != src[i] ? src[i] : std::max(dst[i], src[i]);
       break;
     case ReduceOp::min:
-      for (size_t i = 0; i < n; ++i) dst[i] = std::min(dst[i], src[i]);
+      for (size_t i = 0; i < n; ++i) dst[i] = dst[i] != dst[i] ? dst[i] : src[i] != src[i] ? src[i] : std::min(dst[i], src[i]);
       break;
   }
 }
@@ -120,7 +122,14 @@ Communicator::Communicator(const Options& opts)
     : t_(opts), algorithm_(opts.algorithm), segment_bytes_(opts.segment_bytes), trace_path_(opts.trace_path) {
   // Calibrate even when the algorithm is forced, so benchmarks can print
   // the model's prediction next to the measurement.
-  if (world() > 1) calibrate();
+  if (world() > 1) {
+    try {
+      calibrate();
+    } catch (...) {
+      t_.abort();  // peers fail now instead of waiting out their timeout
+      throw;
+    }
+  }
 }
 
 Communicator::~Communicator() {
@@ -427,9 +436,10 @@ void Communicator::allgather(const void* in, void* out, size_t count, DataType d
 // k, so for large messages every link streams at once and the time
 // approaches size/bandwidth instead of (world-1) * size/bandwidth.
 void Communicator::broadcast(void* data, size_t count, DataType dt, int root) {
+  // A bad argument fails this call only; inside run() it would abort the job.
+  if (root < 0 || root >= world()) throw Error("ringlink: broadcast root " + std::to_string(root) + " out of range");
   run(Collective::broadcast, dt, count, [&](uint32_t tag) {
     int p = world(), r = rank();
-    if (root < 0 || root >= p) throw Error("ringlink: broadcast root " + std::to_string(root) + " out of range");
     if (p == 1) return;
     size_t es = dtype_size(dt);
     size_t bytes = count * es;

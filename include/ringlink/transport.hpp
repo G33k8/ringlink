@@ -1,5 +1,5 @@
 // Point-to-point transport: rendezvous, a full TCP mesh, and framed
-// non-blocking messaging driven by epoll.
+// non-blocking messaging driven by poll.
 #pragma once
 
 #include <chrono>
@@ -83,15 +83,12 @@ class Transport {
 
  private:
   void connect_mesh(const Options& opts);
-  void arm(int peer, uint32_t events);
 
   int rank_;
   int world_;
   std::chrono::milliseconds timeout_;
   std::chrono::milliseconds connect_timeout_;
-  int epoll_fd_ = -1;
   std::vector<int> fds_;         // fds_[peer], -1 for self
-  std::vector<uint32_t> armed_;  // epoll interest currently set per peer
 };
 
 }  // namespace ringlink

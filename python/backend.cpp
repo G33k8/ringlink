@@ -26,6 +26,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
@@ -33,6 +34,7 @@
 #include <list>
 #include <mutex>
 #include <random>
+#include <sstream>
 #include <thread>
 
 #include "ringlink/comm.hpp"
@@ -115,7 +117,10 @@ class ProcessGroupRinglink : public c10d::Backend {
     for (int i = 0; i < nstreams; ++i) {
       // torchrun's TCPStore already owns MASTER_PORT, so rank 0 picks a
       // free port per stream for ringlink's own rendezvous and publishes it
-      // through the store, with a random job id so meshes never cross.
+      // through the store with its own host name (MASTER_ADDR is the store's
+      // host, which in a subgroup or with tcp:// / file:// init need not be
+      // this group's rank 0) and a random job id so meshes never cross.
+      // RINGLINK_HOST overrides the published name, e.g. with an IP.
       ringlink::Options o = ringlink::Options::from_env();
       o.rank = rank;
       o.world = size;
@@ -126,14 +131,15 @@ class ProcessGroupRinglink : public c10d::Backend {
       if (rank == 0) {
         std::random_device rd;
         uint64_t job = (static_cast<uint64_t>(rd()) << 32) | rd();
-        std::string value = std::to_string(free_port()) + " " + std::to_string(job);
+        std::string value = own_host() + " " + std::to_string(free_port()) + " " + std::to_string(job);
         store->set(key, std::vector<uint8_t>(value.begin(), value.end()));
       }
       auto bytes = store->get(key);
-      std::string value(bytes.begin(), bytes.end());
-      size_t space = value.find(' ');
-      o.master_port = static_cast<uint16_t>(std::stoi(value.substr(0, space)));
-      o.job_id = std::stoull(value.substr(space + 1));
+      std::istringstream in(std::string(bytes.begin(), bytes.end()));
+      int port = 0;
+      in >> o.master_addr >> port >> o.job_id;
+      TORCH_CHECK(in && port > 0 && port < 65536, "ringlink: malformed rendezvous record in store");
+      o.master_port = static_cast<uint16_t>(port);
       auto st = std::make_unique<Stream>();
       st->comm = std::make_unique<ringlink::Communicator>(o);
       streams_.push_back(std::move(st));
@@ -283,6 +289,13 @@ class ProcessGroupRinglink : public c10d::Backend {
     return false;
   }
 
+  static std::string own_host() {
+    if (const char* h = std::getenv("RINGLINK_HOST")) return h;
+    char name[256] = {};
+    TORCH_CHECK(gethostname(name, sizeof name - 1) == 0, "ringlink: gethostname failed");
+    return name;
+  }
+
   static uint16_t free_port() {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in a{};
@@ -353,7 +366,8 @@ class ProcessGroupRinglink : public c10d::Backend {
 
   bool sync_ = false;
   std::vector<std::unique_ptr<Stream>> streams_;
-  size_t next_allreduce_ = 0;
+  // Callbacks (e.g. PowerSGD's) issue collectives from completion threads.
+  std::atomic<size_t> next_allreduce_{0};
   std::mutex inflight_mu_;
   std::list<InFlight> inflight_;
 };
