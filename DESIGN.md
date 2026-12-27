@@ -28,7 +28,7 @@ README.
  ┌──────┴───────────────────────────────────────────────┐
  │ Transport (src/transport.cpp)                         │
  │  rendezvous via rank 0, full TCP mesh, handshake      │
- │  framed messages, non-blocking sockets, epoll         │
+ │  framed messages, non-blocking sockets, poll          │
  └──────────────────────────────────────────────────────┘
 ```
 
@@ -63,7 +63,9 @@ allocation. Integers are native-endian: the cluster is assumed homogeneous
 3. **Ranks agree to the bit.** Each ring chunk is summed once along one
    path, then copied; recursive-doubling partners compute a+b and b+a,
    which IEEE arithmetic makes identical. DDP replicas therefore never
-   drift.
+   drift. max/min propagate NaN regardless of argument order (as torch
+   does); the one exception left is max(+0, −0), where partners may keep
+   differently signed zeros.
 4. **A stream runs its collectives strictly in submission order**, and an
    operation touching a tensor that is still in flight on another stream
    waits for it. Together these give PyTorch's in-order semantics with two
@@ -80,7 +82,7 @@ allocation. Integers are native-endian: the cluster is assumed homogeneous
 | Decision | Alternatives considered | Why | Evidence |
 | --- | --- | --- | --- |
 | `sendrecv` as the only data primitive | separate blocking send and recv | A ring step that sends then receives deadlocks once messages exceed socket buffers | Test: 8 MB both ways at once |
-| Level-triggered epoll, interest set per call | Edge-triggered | Simpler invariant (no drain-until-EAGAIN); the cost is noise next to a round trip | strace: 48 `epoll_wait` calls per benchmark run |
+| `poll()` on the call's own sockets | One level-triggered epoll set for all peers (first version) | epoll reported hangups on uninvolved peers' sockets, so waits spun and skipped their deadline | Review repro: 500 ms timeout fired at 4.8 s; regression test |
 | Header read before payload | One `readv` | A bad frame never touches the caller's buffer | Mismatch tests |
 | `TCP_NODELAY` | Nagle | Nagle delays small frames waiting for ACKs | Small-message latency |
 | Ring for large, recursive doubling for small, chosen per call by a calibrated α-β-γ model | Fixed thresholds | Adapts to the network; predictions can be checked | 4.2× at 1 KB; auto optimal at every measured size |
@@ -88,7 +90,7 @@ allocation. Integers are native-endian: the cluster is assumed homogeneous
 | 256 KB pipeline segments | 64 KB, 1 MB, none | Small: syscall cost; large: lost overlap | 10 Gbit/s sweep: 123 / 105 / 113 ms |
 | Two streams, round-robin by call count | One progress thread | One thread serialised DDP buckets and lost to Gloo by 4% | 2 streams: +6% over Gloo |
 | Complete futures off the progress thread | Inline | Inline deadlocked with PowerSGD | Regression test |
-| Abort on first failure | Each rank waits for its own deadline | Detection spreads in ~2 ms instead of one timeout per hop | Kill: all survivors in 46 ms |
+| Abort on first failure | Each rank waits for its own deadline | Detection spreads in ~2 ms instead of one timeout per hop | Kill: all survivors in ≤46 ms |
 | Separate connect and collective timeouts | One timeout | Short collective deadlines broke container startup | Fault harness |
 | Trusted network, no TLS/auth | Authenticated peers | Same model as NCCL and Gloo; messages still validated | – |
 
@@ -107,5 +109,8 @@ allocation. Integers are native-endian: the cluster is assumed homogeneous
   with several buckets) are detected, not fixed. Ordering such collectives
   by a logical id rather than arrival order would fix it; Gloo fails the
   same way, less legibly.
+- **Sync mode with comm hooks.** `RINGLINK_SYNC=1` runs collectives in the
+  calling thread; a hook that issues collectives from a callback would
+  then share a Communicator across threads. Use async mode with hooks.
 - **No elastic membership.** A failure ends the communicator; recovery is a
   restart from a checkpoint.
