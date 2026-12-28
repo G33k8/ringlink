@@ -46,11 +46,13 @@ struct Options {
   std::chrono::milliseconds connect_timeout{60000};
   Algorithm algorithm = Algorithm::automatic;
   size_t segment_bytes = 256 << 10;  // ring pipelining granularity
+  // Send f32 all-reduce data as bf16 (half the bytes); sums stay f32.
+  bool compress_bf16 = false;
   std::string trace_path;            // non-empty: write a Chrome/Perfetto trace
 
   // Reads RANK, WORLD_SIZE, MASTER_ADDR, MASTER_PORT (same names as
   // torchrun) plus RINGLINK_JOB_ID, RINGLINK_TIMEOUT_MS,
-  // RINGLINK_CONNECT_TIMEOUT_MS, RINGLINK_ALGO
+  // RINGLINK_CONNECT_TIMEOUT_MS, RINGLINK_COMPRESS (bf16), RINGLINK_ALGO
   // (auto|ring|rd), RINGLINK_SEGMENT_BYTES and RINGLINK_TRACE.
   static Options from_env();
 };

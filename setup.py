@@ -12,7 +12,7 @@ setup(
             "ringlink._C",
             ["python/backend.cpp", "src/transport.cpp", "src/comm.cpp"],
             include_dirs=["include"],
-            extra_compile_args=["-O3", "-std=c++17"],
+            extra_compile_args=["-O3"],
         )
     ],
     cmdclass={"build_ext": BuildExtension},

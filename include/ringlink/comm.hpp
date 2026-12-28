@@ -22,6 +22,11 @@ const char* to_string(Collective c);
 // dst[i] = op(dst[i], src[i]) for i < count.
 void reduce_into(void* dst, const void* src, size_t count, DataType dt, ReduceOp op);
 
+// bfloat16: the top 16 bits of an IEEE float (8-bit exponent, 7-bit
+// mantissa), rounded to nearest even. Same range as f32, ~3 decimal digits.
+void to_bf16(uint16_t* dst, const float* src, size_t count);
+void from_bf16(float* dst, const uint16_t* src, size_t count);
+
 // One entry of the flight recorder: what this rank was doing, and whether
 // it finished. Dumped on failure so ranks' histories can be lined up.
 struct Record {
@@ -70,7 +75,7 @@ class Communicator {
   std::vector<Record> history() const;
 
   // The algorithm allreduce would use for `bytes`, and the model behind it.
-  Algorithm choose(size_t bytes) const;
+  Algorithm choose(size_t bytes, DataType dt = DataType::f32) const;
   const CostModel& model() const { return model_; }
 
  private:
@@ -83,6 +88,9 @@ class Communicator {
 
   void ring_reduce_scatter(char* buf, const std::vector<size_t>& bounds, DataType dt, ReduceOp op, uint32_t tag);
   void ring_allgather(char* buf, const std::vector<size_t>& bounds, size_t esize, uint32_t tag);
+  // The same two ring phases with bf16 on the wire (f32 sum only).
+  void ring_reduce_scatter_bf16(float* buf, const std::vector<size_t>& bounds, ReduceOp op, uint32_t tag);
+  void ring_allgather_bf16(float* buf, const std::vector<size_t>& bounds, uint32_t tag);
   void rd_allreduce(char* buf, size_t count, DataType dt, ReduceOp op, uint32_t tag);
   void calibrate();
 
@@ -103,6 +111,8 @@ class Communicator {
   size_t recorded_ = 0;
   Algorithm algorithm_;
   size_t segment_bytes_;
+  bool compress_bf16_;
+  std::vector<uint16_t> wire_out_, wire_in_;
   CostModel model_;
   std::string trace_path_;
   std::vector<Span> spans_;

@@ -222,22 +222,6 @@ class ProcessGroupRinglink : public c10d::Backend {
     });
   }
 
-  c10::intrusive_ptr<c10d::Work> _allgather_base(at::Tensor& output, at::Tensor& input,
-                                                 const c10d::AllgatherOptions& /*opts*/) override {
-    check_tensor(input);
-    check_tensor(output);
-    TORCH_CHECK(output.numel() == input.numel() * size_ && output.scalar_type() == input.scalar_type(),
-                "ringlink: output must hold world-size copies of the input");
-    TORCH_CHECK(output.is_contiguous(), "ringlink: output must be contiguous");
-    at::Tensor in = input, out = output;
-    DataType dt = to_dtype(in);
-    ringlink::Communicator* c = streams_[0]->comm.get();
-    return enqueue(c10d::OpType::_ALLGATHER_BASE, {out}, 0, {in, out}, false, [c, in, out, dt] {
-      at::Tensor ci = in.contiguous();
-      c->allgather(ci.data_ptr(), out.data_ptr(), ci.numel(), dt);
-    });
-  }
-
   c10::intrusive_ptr<c10d::Work> barrier(const c10d::BarrierOptions& /*opts*/) override {
     ringlink::Communicator* c = streams_[0]->comm.get();
     return enqueue(c10d::OpType::BARRIER, {}, 0, {}, true, [c] { c->barrier(); });

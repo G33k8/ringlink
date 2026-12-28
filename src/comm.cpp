@@ -10,9 +10,6 @@
 namespace ringlink {
 namespace {
 
-// Broadcast forwards in segments so a middle rank can pass segment k on
-// while segment k+1 is still arriving.
-constexpr size_t kBroadcastSegmentBytes = 1 << 20;
 
 template <typename T>
 void reduce_typed(T* dst, const T* src, size_t n, ReduceOp op) {
@@ -118,8 +115,31 @@ double CostModel::recursive_doubling(size_t n, int p) const {
   return t;
 }
 
+void to_bf16(uint16_t* dst, const float* src, size_t count) {
+  for (size_t i = 0; i < count; ++i) {
+    uint32_t u;
+    std::memcpy(&u, &src[i], 4);
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+      dst[i] = static_cast<uint16_t>((u >> 16) | 0x40);  // NaN stays NaN
+    } else {
+      dst[i] = static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1)) >> 16);  // round to nearest even
+    }
+  }
+}
+
+void from_bf16(float* dst, const uint16_t* src, size_t count) {
+  for (size_t i = 0; i < count; ++i) {
+    uint32_t u = static_cast<uint32_t>(src[i]) << 16;
+    std::memcpy(&dst[i], &u, 4);
+  }
+}
+
 Communicator::Communicator(const Options& opts)
-    : t_(opts), algorithm_(opts.algorithm), segment_bytes_(opts.segment_bytes), trace_path_(opts.trace_path) {
+    : t_(opts),
+      algorithm_(opts.algorithm),
+      segment_bytes_(opts.segment_bytes),
+      compress_bf16_(opts.compress_bf16),
+      trace_path_(opts.trace_path) {
   // Calibrate even when the algorithm is forced, so benchmarks can print
   // the model's prediction next to the measurement.
   if (world() > 1) {
@@ -213,11 +233,14 @@ void Communicator::calibrate() {
   model_ = {params[0], params[1], params[2]};
 }
 
-Algorithm Communicator::choose(size_t bytes) const {
+Algorithm Communicator::choose(size_t bytes, DataType dt) const {
   if (algorithm_ != Algorithm::automatic) return algorithm_;
   int p = world();
-  return model_.recursive_doubling(bytes, p) < model_.ring(bytes, p) ? Algorithm::recursive_doubling
-                                                                       : Algorithm::ring;
+  // Compression halves what the ring puts on the wire (doubling is not
+  // compressed: it is used for small, latency-bound messages).
+  size_t ring_bytes = compress_bf16_ && dt == DataType::f32 ? bytes / 2 : bytes;
+  return model_.recursive_doubling(bytes, p) < model_.ring(ring_bytes, p) ? Algorithm::recursive_doubling
+                                                                            : Algorithm::ring;
 }
 
 // Every frame of a collective carries (sequence number, operation, dtype),
@@ -341,6 +364,68 @@ void Communicator::ring_allgather(char* buf, const std::vector<size_t>& bounds, 
   }
 }
 
+// bf16 on the wire. Reduce-scatter sends each partial sum rounded to bf16
+// and adds what arrives in f32. Before the all-gather, the owner of each
+// finished chunk rounds its own copy to bf16 too: every rank then holds
+// exactly the values that travelled, so ranks still agree to the bit.
+// Rounding happens once per hop, so the error grows with p (tested).
+void Communicator::ring_reduce_scatter_bf16(float* buf, const std::vector<size_t>& bounds, ReduceOp op,
+                                            uint32_t tag) {
+  int p = world(), r = rank();
+  int right = (r + 1) % p, left = (r + p - 1) % p;
+  size_t seg = std::max<size_t>(1, segment_bytes_ / 4);
+  wire_out_.resize(seg);
+  wire_in_.resize(seg);
+  scratch_.resize(seg * 4);
+  float* incoming = reinterpret_cast<float*>(scratch_.data());
+  auto segments = [&](size_t n) { return std::max<size_t>(1, (n + seg - 1) / seg); };
+  for (int s = 0; s < p - 1; ++s) {
+    int si = ((r - s - 1) % p + p) % p;
+    int ri = ((r - s - 2) % p + p) % p;
+    size_t sn = bounds[si + 1] - bounds[si], rn = bounds[ri + 1] - bounds[ri];
+    size_t ns = segments(sn), nr = segments(rn);
+    for (size_t j = 0; j < std::max(ns, nr); ++j) {
+      bool sending = j < ns, receiving = j < nr;
+      size_t slen = sending ? std::min(seg, sn - std::min(sn, j * seg)) : 0;
+      size_t rlen = receiving ? std::min(seg, rn - std::min(rn, j * seg)) : 0;
+      if (slen) to_bf16(wire_out_.data(), buf + bounds[si] + j * seg, slen);
+      int64_t start = now_us();
+      t_.sendrecv(sending ? right : -1, tag, wire_out_.data(), slen * 2, receiving ? left : -1, tag,
+                  wire_in_.data(), rlen * 2);
+      trace("sendrecv", start);
+      if (receiving) {
+        start = now_us();
+        from_bf16(incoming, wire_in_.data(), rlen);
+        reduce_into(buf + bounds[ri] + j * seg, incoming, rlen, DataType::f32, op);
+        trace("reduce", start);
+      }
+    }
+  }
+}
+
+void Communicator::ring_allgather_bf16(float* buf, const std::vector<size_t>& bounds, uint32_t tag) {
+  int p = world(), r = rank();
+  int right = (r + 1) % p, left = (r + p - 1) % p;
+  size_t max_chunk = 0;
+  for (int i = 0; i < p; ++i) max_chunk = std::max(max_chunk, bounds[i + 1] - bounds[i]);
+  wire_out_.resize(max_chunk);
+  wire_in_.resize(max_chunk);
+  // Round this rank's finished chunk exactly as the others will see it.
+  size_t own = bounds[r + 1] - bounds[r];
+  to_bf16(wire_out_.data(), buf + bounds[r], own);
+  from_bf16(buf + bounds[r], wire_out_.data(), own);
+  for (int s = 0; s < p - 1; ++s) {
+    int si = ((r - s) % p + p) % p;
+    int ri = ((r - s - 1) % p + p) % p;
+    size_t sn = bounds[si + 1] - bounds[si], rn = bounds[ri + 1] - bounds[ri];
+    to_bf16(wire_out_.data(), buf + bounds[si], sn);  // exact: already bf16 values
+    int64_t start = now_us();
+    t_.sendrecv(right, tag, wire_out_.data(), sn * 2, left, tag, wire_in_.data(), rn * 2);
+    trace("sendrecv", start);
+    from_bf16(buf + bounds[ri], wire_in_.data(), rn);
+  }
+}
+
 // Recursive doubling: in step k every rank swaps its whole buffer with the
 // rank whose id differs in bit k and reduces, so after log2(p) steps all
 // hold the total. Both partners compute op(a, b) and op(b, a), which are
@@ -392,7 +477,7 @@ void Communicator::allreduce(void* data, size_t count, DataType dt, ReduceOp op)
     if (p == 1) return;
     char* buf = static_cast<char*>(data);
     int64_t start = now_us();
-    if (choose(count * dtype_size(dt)) == Algorithm::recursive_doubling) {
+    if (choose(count * dtype_size(dt), dt) == Algorithm::recursive_doubling) {
       rd_allreduce(buf, count, dt, op, tag);
       trace("rd", start);
       return;
@@ -400,6 +485,12 @@ void Communicator::allreduce(void* data, size_t count, DataType dt, ReduceOp op)
     // Counts need not divide evenly: chunk i is [count*i/p, count*(i+1)/p).
     std::vector<size_t> bounds(p + 1);
     for (int i = 0; i <= p; ++i) bounds[i] = count * i / p;
+    if (compress_bf16_ && dt == DataType::f32) {
+      ring_reduce_scatter_bf16(reinterpret_cast<float*>(buf), bounds, op, tag);
+      ring_allgather_bf16(reinterpret_cast<float*>(buf), bounds, tag);
+      trace("ring_bf16", start);
+      return;
+    }
     ring_reduce_scatter(buf, bounds, dt, op, tag);
     ring_allgather(buf, bounds, dtype_size(dt), tag);
     trace("ring", start);
@@ -432,7 +523,7 @@ void Communicator::allgather(const void* in, void* out, size_t count, DataType d
 }
 
 // Pipelined chain: root -> root+1 -> ... -> root-1. Data is cut into
-// segments; each middle rank forwards segment k-1 while receiving segment
+// segments (RINGLINK_SEGMENT_BYTES, as for the ring); each middle rank forwards segment k-1 while receiving segment
 // k, so for large messages every link streams at once and the time
 // approaches size/bandwidth instead of (world-1) * size/bandwidth.
 void Communicator::broadcast(void* data, size_t count, DataType dt, int root) {
@@ -443,7 +534,7 @@ void Communicator::broadcast(void* data, size_t count, DataType dt, int root) {
     if (p == 1) return;
     size_t es = dtype_size(dt);
     size_t bytes = count * es;
-    size_t seg = std::max(es, kBroadcastSegmentBytes / es * es);
+    size_t seg = std::max(es, segment_bytes_ / es * es);
     size_t nseg = (bytes + seg - 1) / seg;
     int v = (r - root + p) % p;  // position in the chain
     int next = (r + 1) % p, prev = (r + p - 1) % p;
