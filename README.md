@@ -25,7 +25,7 @@ Measured on an emulated 8-node cluster (Docker, 1 Gbit/s links shaped with
   communication streams.
 - **22% shorter training steps** from overlapping communication with
   backpropagation; **+57%** with PowerSGD compression.
-- **46 ms** for every surviving node to detect a crashed one.
+- **≤46 ms** for every surviving node to detect a crashed one.
 - Bugs found and fixed along the way: a deadlock with PowerSGD and
   signed-overflow UB caught by UBSan (both now covered by tests), and a
   calibration that measured the wrong thing (caught by checking the cost
@@ -52,7 +52,7 @@ all-reduce). Design and invariants: [`DESIGN.md`](DESIGN.md).
 ```
  ┌──────────────── Transport ────────────────┐
  │ rendezvous  →  full TCP mesh  →  sendrecv  │
- │ (rank 0)       (handshake)      (epoll)    │
+ │ (rank 0)       (handshake)      (poll)     │
  └────────────────────────────────────────────┘
 ```
 
@@ -77,7 +77,7 @@ neighbour while receiving from the left. If every rank instead did a
 blocking send then a recv, a large message would fill the kernel socket
 buffers and every rank would wait on its neighbour forever. `sendrecv`
 keeps both sockets non-blocking and moves whichever side can make progress,
-sleeping in `epoll_wait` only when neither can.
+sleeping in `poll` on just those one or two sockets only when neither can.
 
 **Every wait has a deadline.** A silent or dead peer produces an error
 naming the peer, never a hang.
@@ -86,7 +86,7 @@ naming the peer, never a hang.
 
 | Decision | Alternatives | Why |
 | --- | --- | --- |
-| Level-triggered epoll, interest re-armed per call | Edge-triggered | Simpler to get right: no "drain until EAGAIN" invariant. The cost (an `epoll_ctl` per call) is noise next to a network round trip. |
+| `poll()` on the call's one or two sockets | One epoll set holding every peer (the first version) | Review found that level-triggered epoll reports hangups on registered sockets even with no interest set: a reset connection to an uninvolved peer made waits spin at 100% CPU and skip their deadline (a 500 ms timeout fired after 4.8 s). Watching only the sockets in use cannot have that bug, and is ~20 lines shorter. Regression test included. |
 | Header read separately before payload | One `readv` into header + buffer | A mismatched frame never writes into the caller's buffer. |
 | `sendmsg` with two iovecs | Copy header + payload into one buffer | Header and payload leave in one syscall with no extra copy. |
 | `TCP_NODELAY` | Nagle on | Nagle holds small frames waiting for an ACK and adds milliseconds to small collectives. |
@@ -514,11 +514,13 @@ into rank 3 and records when each survivor noticed (timeout 2 s):
 
 | Fault | How it looks to the network | First survivor | All 7 survivors |
 | --- | --- | --- | --- |
-| `kill` (process dies) | kernel closes its sockets | 42 ms | **46 ms** |
+| `kill` (process dies) | kernel closes its sockets | ≤42 ms | **≤46 ms** |
 | `pause` (process frozen) | sockets stay open, nothing arrives | 2,020 ms | 2,022 ms |
 | `partition` (100% packet loss) | nothing arrives, nothing closes | 2,071 ms | 2,073 ms |
 
-A dead process is detected in tens of milliseconds. A frozen one or a
+Times are measured from just before the `docker` command that injects the
+fault, so they include Docker's own latency and are upper bounds. A dead
+process is detected in tens of milliseconds. A frozen one or a
 partition can only be detected by a deadline, since nothing on the wire
 distinguishes "slow" from "gone". Once one rank notices, abort spreads it
 to everyone within ~2 ms. Recovery is then a restart from a checkpoint
