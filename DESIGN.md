@@ -105,10 +105,11 @@ allocation. Integers are native-endian: the cluster is assumed homogeneous
 - **A single slow link paces the whole ring.** A slow-rank-aware
   algorithm could roughly halve the damage (the slow rank must only send
   its own share once); not built.
-- **Collectives issued from callbacks in nondeterministic order** (PowerSGD
-  with several buckets) are detected, not fixed. Ordering such collectives
-  by a logical id rather than arrival order would fix it; Gloo fails the
-  same way, less legibly.
+- **Collectives issued from callbacks** (PowerSGD with several buckets)
+  are ordered by logical id only in `RINGLINK_ORDER=negotiate` mode, which
+  gives up stream parallelism. A callback that PyTorch runs inline (its
+  future already complete when `.then()` is attached) is numbered as a
+  program-order collective; ringlink cannot see that case.
 - **Sync mode with comm hooks.** `RINGLINK_SYNC=1` runs collectives in the
   calling thread; a hook that issues collectives from a callback would
   then share a Communicator across threads. Use async mode with hooks.
