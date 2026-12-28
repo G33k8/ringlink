@@ -444,3 +444,21 @@ TEST(Bf16, RanksDisagreeingOnCompressionFailFast) {
   });
   EXPECT_NE((messages[0] + messages[1]).find("sizes differ"), std::string::npos);
 }
+
+TEST(CostModel, DeterministicModeUsesThePinnedModel) {
+  // The algorithm for a size must not depend on a startup measurement:
+  // a size near the crossover could otherwise flip between runs.
+  uint16_t port = free_port();
+  rethrow_first(run_world(3, [&](int r) {
+    Options o = options(r, 3, port);
+    o.deterministic = true;
+    Communicator c(o);
+    EXPECT_EQ(c.model().alpha, CostModel::pinned().alpha);
+    EXPECT_EQ(c.model().beta, CostModel::pinned().beta);
+    EXPECT_EQ(c.choose(1024), Algorithm::recursive_doubling);
+    EXPECT_EQ(c.choose(16 << 20), Algorithm::ring);
+    float x = 1.f;
+    c.allreduce(&x, 1, DataType::f32, ReduceOp::sum);
+    ASSERT_EQ(x, 3.f);
+  }));
+}

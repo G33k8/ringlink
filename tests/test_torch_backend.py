@@ -143,7 +143,69 @@ def rendezvous_host(rank, world, port):
     dist.destroy_process_group()
 
 
+def callback_order(rank, world, port, ordered):
+    # Two collectives issued from completion callbacks, deliberately in
+    # opposite orders on different ranks (as PowerSGD's callbacks do by
+    # accident when buckets finish at different times on different ranks).
+    # Without ordering the ranks run mismatched collectives; with
+    # RINGLINK_ORDER=negotiate they agree on an order by logical id.
+    import time
+
+    if ordered:
+        os.environ["RINGLINK_ORDER"] = "negotiate"
+    os.environ["RINGLINK_TIMEOUT_MS"] = "5000"
+    dist.init_process_group("ringlink", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world)
+    late = 0 if rank == 0 else 1  # rank 0 delays child 0, the others child 1
+
+    def child(i, n):
+        def cb(_):
+            if i == late:
+                time.sleep(0.3)
+            t = torch.full((n,), float(rank + 1))
+            dist.all_reduce(t)  # issued from inside a completion callback
+            return t
+        return cb
+
+    a, b = torch.ones(10), torch.ones(20)
+    fa = dist.all_reduce(a, async_op=True).get_future().then(child(0, 3))
+    fb = dist.all_reduce(b, async_op=True).get_future().then(child(1, 5))
+    expected = float(sum(range(1, world + 1)))
+    assert torch.all(fa.wait() == expected) and torch.all(fb.wait() == expected)
+    dist.barrier()
+    dist.destroy_process_group()
+
+
+def powersgd_many_buckets(rank, world, port):
+    # The case that fails on Gloo (and on ringlink without ordering):
+    # PowerSGD issues collectives from callbacks of several buckets at once.
+    from torch.distributed.algorithms.ddp_comm_hooks import powerSGD_hook as psgd
+
+    os.environ["RINGLINK_ORDER"] = "negotiate"
+    dist.init_process_group("ringlink", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world)
+    torch.manual_seed(0)
+    net = nn.Sequential(nn.Linear(64, 64), nn.ReLU(), nn.Linear(64, 64), nn.ReLU(), nn.Linear(64, 4))
+    model = nn.parallel.DistributedDataParallel(net, bucket_cap_mb=0.01)  # one bucket per layer
+    state = psgd.PowerSGDState(process_group=None, matrix_approximation_rank=2, start_powerSGD_iter=2,
+                               min_compression_rate=0.5)
+    model.register_comm_hook(state, psgd.powerSGD_hook)
+    opt = torch.optim.SGD(model.parameters(), lr=0.1)
+    g = torch.Generator().manual_seed(rank)
+    for _ in range(8):
+        opt.zero_grad()
+        nn.functional.mse_loss(model(torch.randn(16, 64, generator=g)), torch.randn(16, 4, generator=g)).backward()
+        opt.step()
+    params = torch.cat([p.detach().flatten() for p in net.parameters()])
+    gathered = [torch.zeros_like(params) for _ in range(world)]
+    dist.all_gather(gathered, params)
+    assert all(torch.equal(gathered[0], p) for p in gathered[1:]), "replicas diverged"
+    dist.destroy_process_group()
+
+
 def main():
+    mp.spawn(powersgd_many_buckets, args=(WORLD, free_port()), nprocs=WORLD)
+    print("powersgd with many buckets, negotiated: ok")
+    mp.spawn(callback_order, args=(WORLD, free_port(), True), nprocs=WORLD)
+    print("callback-issued collectives in different orders, negotiated: ok")
     mp.spawn(rendezvous_host, args=(WORLD, free_port()), nprocs=WORLD)
     print("rendezvous via store host, subgroup: ok")
     mp.spawn(powersgd, args=(WORLD, free_port()), nprocs=WORLD)
