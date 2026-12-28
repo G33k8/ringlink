@@ -24,7 +24,8 @@ Measured on an emulated 8-node cluster (Docker, 1 Gbit/s links shaped with
   **6% higher DDP training throughput** on CIFAR-10 with two
   communication streams.
 - **22% shorter training steps** from overlapping communication with
-  backpropagation; **+57%** with PowerSGD compression.
+  backpropagation; **+57%** with PowerSGD compression; built-in bf16
+  compression trains **17% faster than Gloo with PyTorch's fp16 hook**.
 - **≤46 ms** for every surviving node to detect a crashed one.
 - Bugs found and fixed along the way: a deadlock with PowerSGD and
   signed-overflow UB caught by UBSan (both now covered by tests), and a
@@ -46,6 +47,7 @@ all-reduce). Design and invariants: [`DESIGN.md`](DESIGN.md).
 | M5 | Async progress, communication/computation overlap | done |
 | M6 | Failure detection, slow and lossy links | done |
 | M7 | Write-up, design doc, interactive visualization | done (real-machine reruns: todo) |
+| M8 | bf16 compression on the wire; LoRA vs full training | done |
 
 ## Architecture (M1)
 
@@ -98,6 +100,7 @@ naming the peer, never a hang.
 | Complete futures off the progress thread | Complete inline | Inline completion runs user callbacks on the progress thread; PowerSGD's callbacks wait on new collectives and deadlocked it. |
 | Abort (shut down every socket) on the first failure | Let each rank time out | One rank's detection reaches the whole job in ~2 ms instead of one timeout per hop. |
 | Separate connect and per-collective timeouts | One timeout | A 2 s collective deadline killed startup of 8 containers that start ~4 s apart. |
+| Compress inside the ring (bf16, owner rounds its own chunk) | PyTorch's fp16 hook; bf16 without owner rounding | Works for any model without hooks and converts per segment; owner rounding keeps ranks bit-identical | +17% over Gloo + fp16 hook; bitwise test fails without the rounding |
 | Trusted-network threat model | TLS, peer auth | Same as NCCL and Gloo: training clusters run on a private network. Messages are still validated. |
 
 ## Collectives (M2)
@@ -241,9 +244,13 @@ line up.
 
 ## ringlink vs Gloo (M3b)
 
-`scripts/compare.sh N RATE DELAY MAX_BYTES` runs ringlink (auto) and then
-PyTorch 2.5.1's Gloo backend (`bench/gloo_allreduce.py`) back to back in the
-same containers with the same shaping, sizes and timing: barrier before
+```bash
+scripts/cluster.sh 8 1gbit 100us -- build/ringlink_collective allreduce 16777216
+scripts/cluster.sh 8 1gbit 100us -- python3 bench/gloo_allreduce.py 16777216
+```
+
+runs ringlink (auto) and then PyTorch 2.5.1's Gloo backend back to back in
+the same containers with the same shaping, sizes and timing: barrier before
 every iteration, each iteration timed at its slowest rank, median of up to
 200. Gloo runs at its defaults; nothing is tuned down.
 
@@ -330,7 +337,7 @@ pip install --no-build-isolation .    # builds against the installed torch (pinn
 `python/backend.cpp` subclasses PyTorch's `c10d::Backend` and implements
 what DDP calls on CPU: `allreduce` (each gradient bucket, every step),
 `broadcast` (parameters at start-up, BatchNorm buffers before each
-forward), `allgather` and `_allgather_base` (shape checks at start-up)
+forward), `allgather` (shape checks at start-up)
 and `barrier`. Scope is DDP; FSDP would also need reduce-scatter.
 
 **Asynchronous by design.** DDP's reducer launches an all-reduce as soon as
@@ -349,7 +356,7 @@ baseline for M5.
 publishes both through the store that PyTorch hands every backend.
 
 **Tested** by `tests/test_torch_backend.py` on 3 processes: every dtype and
-op, non-contiguous tensors, all-gather in both forms, async futures with
+op, non-contiguous tensors, all-gather, async futures with
 `.then()`, rejection of unsupported dtypes, and DDP training (several
 buckets in flight, BatchNorm buffers) on ringlink vs Gloo: replicas stay
 bitwise identical, and final weights match Gloo's to 1.5e-8 (summation
@@ -567,6 +574,85 @@ timeouts. The cost is congestion control (CUBIC) treating random loss
 as congestion and shrinking the window. The next experiment is BBR, which
 does not back off on random loss; the host has the module but loading it
 needs root (`sudo modprobe tcp_bbr`).
+
+## Compression and LoRA (M8)
+
+Two ways to send fewer bytes: compress what is sent, or train fewer
+parameters.
+
+### bf16 on the wire
+
+`RINGLINK_COMPRESS=bf16` sends f32 all-reduce data as bfloat16 (the top 16
+bits of a float: same range, ~3 significant digits) and adds in f32. It
+lives inside the ring, so it works for any model with no hook:
+
+- **Reduce-scatter** sends each partial sum rounded to bf16 and adds what
+  arrives in f32.
+- **Before the all-gather the owner of each finished chunk rounds its own
+  copy to bf16.** Every rank then holds exactly the values that travelled,
+  so ranks still agree to the bit. Without that step the owner keeps the
+  unrounded f32 and replicas drift; the bitwise test fails (checked by
+  removing it).
+- Error is bounded by p roundings of 2⁻⁸ each on partial sums (tested on
+  100k random floats at p = 3, 5, 8). Integer data is never compressed.
+  Ranks configured differently fail fast with "sizes differ".
+- The cost model knows the ring moves half the bytes, so the
+  ring/doubling crossover moves accordingly. Doubling (small messages)
+  is not compressed: it is latency-bound.
+
+Raw all-reduce, 8 ranks, 1 Gbit/s:
+
+| Size | f32 | bf16 | speedup |
+| --- | --- | --- | --- |
+| 256 KB | 3.88 ms | 2.00 ms | 1.9× |
+| 1 MB | 15.7 ms | 7.80 ms | 2.0× |
+| 4 MB | 66.4 ms | 32.8 ms | 2.0× |
+| 16 MB | 263 ms | 138 ms | 1.9× |
+
+**Training, CIFAR-10 CNN, 8 ranks, 2 cores, 1 MB buckets** (three
+interleaved runs for the deciding pair):
+
+| Setup | img/s |
+| --- | --- |
+| Gloo | 1,033 |
+| ringlink | 1,083 |
+| Gloo + PyTorch's `fp16_compress_hook` | 1,217, 1,193, 1,189 (median 1,193) |
+| **ringlink + bf16** | **1,392, 1,407, 1,357 (median 1,392)** |
+
+ringlink's built-in compression trains **17% faster than Gloo with
+PyTorch's compression hook**, and every run beat every Gloo run. The hook
+casts whole buckets in Python-visible tensors before and after a plain
+all-reduce; ringlink converts each 256 KB segment inside the ring as it
+goes out. **Accuracy is unaffected:** 3 epochs on 4 ranks reached 71.1%
+with bf16, against 69.2% (ringlink f32) and 69.8% (Gloo), all single runs.
+
+### LoRA vs full training
+
+LoRA (Hu et al., 2021) freezes the model and trains a low-rank update
+B·A next to chosen weight matrices; only A and B have gradients, so DDP
+all-reduces r·(in+out) numbers per layer instead of in·out. The training
+script implements it in ~20 lines (`LoRALinear`) on a small vision
+transformer (2.7M parameters; rank-8 adapters on every attention block's
+qkv and output projections, plus the classifier).
+
+ViT on CIFAR-10, 8 ranks, 2 cores, 30 steps:
+
+| | Gradients per step | Gloo | ringlink |
+| --- | --- | --- | --- |
+| Full training | 10.8 MB | 355 img/s | 349 img/s |
+| Full, compressed (Gloo fp16 hook / ringlink bf16, 1 MB buckets) | 10.8 MB | 422 img/s | 431 img/s |
+| **LoRA, rank 8** | **0.23 MB (47× less)** | 498 img/s | 500 img/s |
+
+- **LoRA trains 41% faster than full training, and the backends tie.**
+  With 47× less to send, communication stops mattering for this model, and
+  so does the choice of library. Part of the 41% is compute: frozen layers
+  skip their weight gradients.
+- **Compression helps the ViT less than the CNN** (+21% over full
+  training, ~2% over Gloo's hook, within noise): its attention layers make
+  it compute-heavy, so communication is a smaller share of a step.
+- The ViT here is trained from scratch, so its accuracy after 30 steps
+  says nothing about LoRA; these runs measure throughput only. QLoRA
+  (4-bit base weights) needs a GPU library and is out of scope.
 
 ## Build and test
 
