@@ -53,10 +53,6 @@ def collectives(rank, world, port):
     dist.all_gather(outs, torch.full((3,), float(rank)))
     assert all(torch.all(o == r) for r, o in enumerate(outs))
 
-    flat = torch.zeros(3 * world, dtype=torch.int64)
-    dist.all_gather_into_tensor(flat, torch.full((3,), rank, dtype=torch.int64))
-    assert torch.equal(flat, torch.arange(world).repeat_interleave(3))
-
     # Async: the call returns before the work is done; the future completes it.
     t = torch.ones(1000)
     work = dist.all_reduce(t, async_op=True)

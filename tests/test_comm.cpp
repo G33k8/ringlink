@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -140,7 +141,7 @@ TEST(Broadcast, FromEveryRootAcrossSegmentBoundaries) {
     uint16_t port = free_port();
     rethrow_first(run_world(world, [&](int r) {
       Communicator c(options(r, world, port));
-      // 600k floats = 2.4 MB: several 1 MB segments plus a partial one.
+      // 600k floats = 2.4 MB: several 256 KB segments plus a partial one.
       for (size_t n : {size_t{0}, size_t{3}, size_t{600'000}}) {
         for (int root = 0; root < world; ++root) {
           std::vector<float> data(n, -1.f);
@@ -354,4 +355,92 @@ TEST(Broadcast, BadRootFailsTheCallButNotTheCommunicator) {
     c.allreduce(&x, 1, DataType::f32, ReduceOp::sum);  // still usable
     ASSERT_EQ(x, 2.f);
   }));
+}
+TEST(Bf16, RoundsToNearestEvenAndKeepsSpecials) {
+  auto round_trip = [](float x) {
+    uint16_t h;
+    float y;
+    to_bf16(&h, &x, 1);
+    from_bf16(&y, &h, 1);
+    return y;
+  };
+  EXPECT_EQ(round_trip(1.0f), 1.0f);    // representable: exact
+  EXPECT_EQ(round_trip(-3.5f), -3.5f);
+  // 1 + 2^-8 is exactly halfway between bf16 neighbours 1 and 1 + 2^-7:
+  // ties go to the even one (1.0).
+  EXPECT_EQ(round_trip(1.0f + 1.0f / 256), 1.0f);
+  EXPECT_EQ(round_trip(1.0f + 3.0f / 256), 1.0f + 4.0f / 256);  // tie, rounds up to even
+  EXPECT_EQ(round_trip(INFINITY), INFINITY);
+  EXPECT_TRUE(std::isnan(round_trip(NAN)));
+}
+
+TEST(Bf16, CompressedAllreduceIsCloseAndBitwiseIdentical) {
+  for (int world : {3, 5, 8}) {
+    const size_t n = 100'003;
+    uint16_t port = free_port();
+    std::vector<std::vector<float>> results(world), inputs(world);
+    for (int r = 0; r < world; ++r) {
+      std::mt19937 rng(r);
+      std::uniform_real_distribution<float> dist(-1, 1);
+      inputs[r].resize(n);
+      for (float& x : inputs[r]) x = dist(rng);
+    }
+    rethrow_first(run_world(world, [&](int r) {
+      Options o = options(r, world, port, 10000, Algorithm::ring);
+      o.compress_bf16 = true;
+      o.segment_bytes = 4096;  // many segments per chunk
+      Communicator c(o);
+      std::vector<float> data = inputs[r];
+      c.allreduce(data.data(), n, DataType::f32, ReduceOp::sum);
+      results[r] = data;
+    }));
+    for (int r = 1; r < world; ++r) {
+      ASSERT_EQ(std::memcmp(results[0].data(), results[r].data(), n * 4), 0) << "world " << world << " rank " << r;
+    }
+    // Each of the p-1 hops and the owner's final rounding round to bf16
+    // once. bf16 keeps 8 significant bits, so each rounding is off by at
+    // most 2^-8 relative, applied to partial sums no larger than the sum
+    // of magnitudes: p roundings in all.
+    double worst = 0;
+    for (size_t i = 0; i < n; ++i) {
+      double exact = 0, magnitude = 0;
+      for (int r = 0; r < world; ++r) {
+        exact += inputs[r][i];
+        magnitude += std::abs(inputs[r][i]);
+      }
+      double bound = world * std::ldexp(1.0, -8) * magnitude + 1e-6;
+      worst = std::max(worst, std::abs(results[0][i] - exact) / bound);
+      ASSERT_LE(std::abs(results[0][i] - exact), bound) << "world " << world << " i " << i;
+    }
+    EXPECT_GT(worst, 0.01) << "suspiciously exact: was anything compressed?";
+  }
+}
+
+TEST(Bf16, OnlyFloat32IsCompressed) {
+  uint16_t port = free_port();
+  rethrow_first(run_world(3, [&](int r) {
+    Options o = options(r, 3, port, 10000, Algorithm::ring);
+    o.compress_bf16 = true;
+    Communicator c(o);
+    std::vector<int64_t> big(1000, (int64_t{1} << 40) + r);  // not representable in bf16
+    c.allreduce(big.data(), big.size(), DataType::i64, ReduceOp::sum);
+    for (int64_t v : big) ASSERT_EQ(v, 3 * (int64_t{1} << 40) + 3);
+  }));
+}
+
+TEST(Bf16, RanksDisagreeingOnCompressionFailFast) {
+  uint16_t port = free_port();
+  std::vector<std::string> messages(2);
+  run_world(2, [&](int r) {
+    Options o = options(r, 2, port, 2000, Algorithm::ring);
+    o.compress_bf16 = r == 0;
+    Communicator c(o);
+    std::vector<float> data(1000, 1.f);
+    try {
+      c.allreduce(data.data(), data.size(), DataType::f32, ReduceOp::sum);
+    } catch (const Error& e) {
+      messages[r] = e.what();
+    }
+  });
+  EXPECT_NE((messages[0] + messages[1]).find("sizes differ"), std::string::npos);
 }
