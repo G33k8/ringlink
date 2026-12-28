@@ -17,6 +17,18 @@
 // collectives use stream 0. To keep PyTorch's in-order semantics, an
 // operation whose tensor overlaps one still in flight waits for it first,
 // and a barrier waits for everything in flight.
+//
+// RINGLINK_ORDER=negotiate (for comm hooks such as PowerSGD with several
+// buckets): collectives issued from completion callbacks reach each rank
+// in a different order, because each rank's data arrives at a different
+// time. Each collective gets a logical id that is the same on every rank:
+// collectives the program issues are numbered in program order, and one
+// issued from inside a callback is named after the collective whose
+// completion ran that callback ("child 0 of #12"). One executor thread
+// repeatedly swaps its ready ids with every rank over a separate control
+// mesh and runs the smallest id that every rank has ready, so all ranks
+// run the same collectives in the same order. Cost: one small all-gather
+// per collective, and no stream parallelism.
 #include <torch/extension.h>
 #include <torch/csrc/distributed/c10d/Backend.hpp>
 #include <torch/csrc/distributed/c10d/Store.hpp>
@@ -26,12 +38,14 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
 #include <functional>
 #include <list>
+#include <map>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -96,10 +110,18 @@ class RinglinkWork : public c10d::Work {
   void succeed() { future_->markCompleted(c10::IValue(outputs_)); }
   void fail(std::exception_ptr e) { future_->setError(e); }
 
+  // Logical id (negotiate mode): a path such as {12, 1, 0, 0} = child 0 of
+  // #12. Entries are 1-based, 0 ends the path, so a parent sorts first.
+  std::array<uint32_t, 4> key{};
+  std::atomic<uint32_t> children{0};
+
  private:
   std::vector<at::Tensor> outputs_;
   c10::intrusive_ptr<c10::ivalue::Future> future_;
 };
+
+// The collective whose completion is running callbacks on this thread.
+thread_local RinglinkWork* completing = nullptr;
 
 class ProcessGroupRinglink : public c10d::Backend {
  public:
@@ -113,6 +135,10 @@ class ProcessGroupRinglink : public c10d::Backend {
     const char* sync = std::getenv("RINGLINK_SYNC");
     sync_ = sync && std::string(sync) == "1";
     if (sync_) nstreams = 1;
+    const char* order = std::getenv("RINGLINK_ORDER");
+    negotiate_ = order && std::string(order) == "negotiate";
+    TORCH_CHECK(!(negotiate_ && sync_), "ringlink: RINGLINK_ORDER=negotiate needs async mode");
+    if (negotiate_) nstreams = 2;  // stream 0: data, stream 1: control
 
     for (int i = 0; i < nstreams; ++i) {
       // torchrun's TCPStore already owns MASTER_PORT, so rank 0 picks a
@@ -144,7 +170,9 @@ class ProcessGroupRinglink : public c10d::Backend {
       st->comm = std::make_unique<ringlink::Communicator>(o);
       streams_.push_back(std::move(st));
     }
-    if (!sync_) {
+    if (negotiate_) {
+      executor_ = std::thread([this] { negotiate_loop(); });
+    } else if (!sync_) {
       for (auto& st : streams_) {
         Stream* raw = st.get();
         raw->worker = std::thread([raw] { raw->loop(); });
@@ -163,6 +191,12 @@ class ProcessGroupRinglink : public c10d::Backend {
     for (auto& st : streams_) {
       if (st->worker.joinable()) st->worker.join();
     }
+    {
+      std::lock_guard<std::mutex> lock(ready_mu_);
+      stop_ = true;
+    }
+    ready_cv_.notify_all();
+    if (executor_.joinable()) executor_.join();
   }
 
   const std::string getBackendName() const override { return "ringlink"; }
@@ -173,7 +207,7 @@ class ProcessGroupRinglink : public c10d::Backend {
     at::Tensor t = tensors[0];
     DataType dt = to_dtype(t);
     ReduceOp op = to_op(opts.reduceOp);
-    size_t s = next_allreduce_++ % streams_.size();
+    size_t s = negotiate_ ? 0 : next_allreduce_++ % streams_.size();
     ringlink::Communicator* c = streams_[s]->comm.get();
     return enqueue(c10d::OpType::ALLREDUCE, {t}, s, {t}, false, [c, t, dt, op] {
       at::Tensor ct = t.contiguous();
@@ -295,6 +329,7 @@ class ProcessGroupRinglink : public c10d::Backend {
                                          const std::vector<at::Tensor>& touched, bool everything,
                                          std::function<void()> fn) {
     auto work = c10::make_intrusive<RinglinkWork>(op, std::move(outputs));
+    if (negotiate_) return enqueue_ordered(work, std::move(fn));
     InFlight entry{{}, everything, work};
     for (auto& t : touched) entry.ranges.push_back(range_of(t));
 
@@ -325,10 +360,7 @@ class ProcessGroupRinglink : public c10d::Backend {
       // itself, forever. So completion happens on a thread of its own.
       // ponytail: one short-lived thread per collective (~tens of us);
       // a completion pool if collectives per second ever make it show.
-      std::thread([work, error] {
-        if (error) work->fail(error);
-        else work->succeed();
-      }).detach();
+      complete(work, error);
     };
     if (sync_) {
       task();
@@ -343,13 +375,118 @@ class ProcessGroupRinglink : public c10d::Backend {
     return work;
   }
 
+  static void complete(const c10::intrusive_ptr<RinglinkWork>& work, std::exception_ptr error) {
+    std::thread([work, error] {
+      completing = work.get();  // collectives issued by callbacks become its children
+      if (error) work->fail(error);
+      else work->succeed();
+      completing = nullptr;
+    }).detach();
+  }
+
+  c10::intrusive_ptr<c10d::Work> enqueue_ordered(const c10::intrusive_ptr<RinglinkWork>& work,
+                                                 std::function<void()> fn) {
+    if (completing) {
+      work->key = completing->key;
+      size_t depth = 0;
+      while (depth < work->key.size() && work->key[depth]) ++depth;
+      TORCH_CHECK(depth < work->key.size(), "ringlink: callbacks nested too deeply for ordering");
+      work->key[depth] = ++completing->children;
+    } else {
+      work->key[0] = ++next_main_;
+    }
+    {
+      std::lock_guard<std::mutex> lock(ready_mu_);
+      ready_.emplace(work->key, Ready{work, std::move(fn)});
+    }
+    ready_cv_.notify_one();
+    return work;
+  }
+
+  // Each round: every rank all-gathers the smallest kMaxIds ids it has
+  // ready, and all run the smallest id present on every rank. Rounds are
+  // collectives on their own mesh, so all ranks run them in lockstep.
+  void negotiate_loop() {
+    constexpr size_t kMaxIds = 32;
+    constexpr uint32_t kNone = 0xFFFFFFFFu;
+    ringlink::Communicator& control = *streams_[1]->comm;
+    for (;;) {
+      std::vector<uint32_t> mine(kMaxIds * 4, kNone);
+      {
+        std::unique_lock<std::mutex> lock(ready_mu_);
+        ready_cv_.wait(lock, [this] { return stop_ || !ready_.empty(); });
+        if (ready_.empty()) return;  // stopped and drained
+        size_t i = 0;
+        for (auto it = ready_.begin(); it != ready_.end() && i < kMaxIds; ++it, ++i)
+          std::copy(it->first.begin(), it->first.end(), mine.begin() + i * 4);
+      }
+      std::vector<uint32_t> all(mine.size() * size_);
+      try {
+        control.allgather(mine.data(), all.data(), mine.size(), DataType::i32);
+      } catch (...) {
+        fail_all(std::current_exception());
+        return;
+      }
+      // The smallest of rank 0's ids that every other rank also listed.
+      std::array<uint32_t, 4> chosen{};
+      bool found = false;
+      for (size_t i = 0; i < kMaxIds && !found; ++i) {
+        const uint32_t* id = &all[i * 4];
+        if (id[0] == kNone) break;
+        bool everywhere = true;
+        for (int r = 1; r < size_ && everywhere; ++r) {
+          bool has = false;
+          for (size_t j = 0; j < kMaxIds && !has; ++j) has = std::equal(id, id + 4, &all[(r * kMaxIds + j) * 4]);
+          everywhere = has;
+        }
+        if (everywhere) {
+          std::copy(id, id + 4, chosen.begin());
+          found = true;
+        }
+      }
+      if (!found) continue;  // ranks are still issuing; ask again
+      Ready next;
+      {
+        std::lock_guard<std::mutex> lock(ready_mu_);
+        auto it = ready_.find(chosen);
+        next = std::move(it->second);
+        ready_.erase(it);
+      }
+      std::exception_ptr error;
+      try {
+        next.fn();
+      } catch (...) {
+        error = std::current_exception();
+      }
+      complete(next.work, error);
+    }
+  }
+
+  void fail_all(std::exception_ptr error) {
+    std::lock_guard<std::mutex> lock(ready_mu_);
+    for (auto& [key, r] : ready_) complete(r.work, error);
+    ready_.clear();
+  }
+
   void forget(std::list<InFlight>::iterator it) {
     std::lock_guard<std::mutex> lock(inflight_mu_);
     inflight_.erase(it);
   }
 
   bool sync_ = false;
+  bool negotiate_ = false;
   std::vector<std::unique_ptr<Stream>> streams_;
+  // Negotiate mode: collectives waiting for every rank to have them ready.
+  struct Ready {
+    c10::intrusive_ptr<RinglinkWork> work;
+    std::function<void()> fn;
+  };
+  std::mutex ready_mu_;
+  std::condition_variable ready_cv_;
+  std::map<std::array<uint32_t, 4>, Ready> ready_;
+  bool stop_ = false;
+  std::atomic<uint32_t> next_main_{0};
+  std::thread executor_;
   // Callbacks (e.g. PowerSGD's) issue collectives from completion threads.
   std::atomic<size_t> next_allreduce_{0};
   std::mutex inflight_mu_;

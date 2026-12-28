@@ -237,6 +237,7 @@ Options Options::from_env() {
   if (segment <= 0) fail("RINGLINK_SEGMENT_BYTES must be positive");
   o.segment_bytes = static_cast<size_t>(segment);
   if (const char* t = std::getenv("RINGLINK_TRACE")) o.trace_path = t;
+  if (const char* d = std::getenv("RINGLINK_DETERMINISTIC")) o.deterministic = std::string(d) == "1";
   if (const char* c = std::getenv("RINGLINK_COMPRESS")) {
     std::string mode = c;
     if (mode == "bf16") o.compress_bf16 = true;

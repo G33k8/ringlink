@@ -47,6 +47,9 @@ struct CostModel {
 
   // Predicted all-reduce time of n bytes on p ranks.
   double ring(size_t n, int p) const;
+  // The model used in deterministic mode: roughly a 1 Gbit/s Ethernet
+  // cluster (100 us latency, 8 ns/byte, 0.05 ns/byte to reduce).
+  static CostModel pinned() { return {100e-6, 8e-9, 5e-11}; }
   double recursive_doubling(size_t n, int p) const;
 };
 

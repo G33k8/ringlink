@@ -142,7 +142,9 @@ Communicator::Communicator(const Options& opts)
       trace_path_(opts.trace_path) {
   // Calibrate even when the algorithm is forced, so benchmarks can print
   // the model's prediction next to the measurement.
-  if (world() > 1) {
+  if (opts.deterministic) {
+    model_ = CostModel::pinned();
+  } else if (world() > 1) {
     try {
       calibrate();
     } catch (...) {

@@ -48,6 +48,9 @@ struct Options {
   size_t segment_bytes = 256 << 10;  // ring pipelining granularity
   // Send f32 all-reduce data as bf16 (half the bytes); sums stay f32.
   bool compress_bf16 = false;
+  // Pin the cost model instead of calibrating, so the algorithm chosen for
+  // a given size is the same on every run, not just on every rank.
+  bool deterministic = false;
   std::string trace_path;            // non-empty: write a Chrome/Perfetto trace
 
   // Reads RANK, WORLD_SIZE, MASTER_ADDR, MASTER_PORT (same names as
