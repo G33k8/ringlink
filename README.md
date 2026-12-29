@@ -23,6 +23,8 @@ Measured on an emulated 8-node cluster (Docker, 1 Gbit/s links shaped with
 - **Same bandwidth as Gloo for large ones** (both at the ceiling), and
   **6% higher DDP training throughput** on CIFAR-10 with two
   communication streams.
+- **PowerSGD with many buckets works** (15 of 16 runs) where Gloo fails
+  every run, by agreeing on collective order with logical ids.
 - **22% shorter training steps** from overlapping communication with
   backpropagation; **+57%** with PowerSGD compression; built-in bf16
   compression trains **17% faster than Gloo with PyTorch's fp16 hook**.
@@ -48,6 +50,7 @@ all-reduce). Design and invariants: [`DESIGN.md`](DESIGN.md).
 | M6 | Failure detection, slow and lossy links | done |
 | M7 | Write-up, design doc, interactive visualization | done (real-machine reruns: todo) |
 | M8 | bf16 compression on the wire; LoRA vs full training | done |
+| M9 | Logical-id ordering for collectives issued from callbacks; deterministic mode | done |
 
 ## Architecture (M1)
 
@@ -101,6 +104,7 @@ naming the peer, never a hang.
 | Abort (shut down every socket) on the first failure | Let each rank time out | One rank's detection reaches the whole job in ~2 ms instead of one timeout per hop. |
 | Separate connect and per-collective timeouts | One timeout | A 2 s collective deadline killed startup of 8 containers that start ~4 s apart. |
 | Compress inside the ring (bf16, owner rounds its own chunk) | PyTorch's fp16 hook; bf16 without owner rounding | Works for any model without hooks and converts per segment; owner rounding keeps ranks bit-identical | +17% over Gloo + fp16 hook; bitwise test fails without the rounding |
+| Negotiate execution order by logical id (opt-in) | Complete futures in issue order (NCCL's behaviour); per-signature matching | Futures can't complete before the data arrives on a CPU; matching by tensor shape could pair two different same-shaped buckets | PowerSGD multi-bucket: 15/16 runs vs Gloo 0/10 |
 | Trusted-network threat model | TLS, peer auth | Same as NCCL and Gloo: training clusters run on a private network. Messages are still validated. |
 
 ## Collectives (M2)
@@ -653,6 +657,71 @@ ViT on CIFAR-10, 8 ranks, 2 cores, 30 steps:
 - The ViT here is trained from scratch, so its accuracy after 30 steps
   says nothing about LoRA; these runs measure throughput only. QLoRA
   (4-bit base weights) needs a GPU library and is out of scope.
+
+## Ordering collectives issued from callbacks (M9)
+
+M5 found that PowerSGD with several DDP buckets fails on CPU backends:
+ranks issue collectives from completion callbacks in different orders, and
+ringlink's tag check reported `rank 0 is in allreduce #25 but rank 1 sent
+allreduce #25: sizes differ`.
+
+**Why it works on NCCL and not on CPU backends.** ProcessGroupNCCL marks a
+collective's future complete as soon as the work is queued on the GPU
+stream, so `.then()` callbacks run immediately, in issue order, on every
+rank. A CPU backend completes the future when the data has actually
+arrived, which happens at a different moment on each rank, so callbacks
+(and the collectives they issue) run in a different order on each rank.
+
+**The fix: name collectives the same way on every rank, then agree on an
+order.** With `RINGLINK_ORDER=negotiate`:
+
+- Every collective gets a **logical id**. Collectives the program issues are
+  numbered in program order (`#12`); one issued from inside a callback is
+  named after the collective whose completion ran that callback (`#12.1`,
+  "first child of #12"). The backend knows which completion is running
+  because it runs the callbacks itself, on its completion threads. The id
+  is the same on every rank, however late the callback runs.
+- One executor thread repeatedly **all-gathers the ids each rank has ready**
+  (over a second, control-only mesh) and runs the smallest id that every
+  rank has. All ranks therefore run the same collectives in the same order.
+  This is Horovod's negotiation, keyed by logical id instead of tensor name.
+
+A test forces the problem: two callbacks issue all-reduces, one deliberately
+late on rank 0 and the other on the remaining ranks. Without ordering it
+fails every time with the size-mismatch error; with ordering it passes.
+A DDP + PowerSGD test with one bucket per layer fails 5 of 5 runs without
+ordering and passes with it, with replicas bit-identical.
+
+**Results** (CIFAR-10 CNN, PowerSGD rank 2, 1 MB buckets, 8 ranks, 2 cores
+each, 20 steps; a run counts as failed if any rank errors or hangs):
+
+| Backend | Runs that completed |
+| --- | --- |
+| Gloo | **0 of 10** |
+| ringlink, default ordering | 1 of 10 |
+| ringlink, `RINGLINK_ORDER=negotiate` | **15 of 16** |
+
+Throughput of the completed negotiated runs: median 1,406 img/s, the same
+as unordered ringlink's one completed run (1,402) and above any
+configuration in M5, so negotiation is not the bottleneck here. The one
+negotiated failure did not recur in 6 further runs with full logging, so
+its cause is not established; the race described below is the likeliest
+candidate.
+
+**Cost and limits.** Each collective costs one extra small all-gather (the
+id lists, 512 bytes per rank), and collectives run one at a time rather than
+on two streams, so this mode is for hooks that need it, not the default.
+One race remains: if a collective finishes before the program attaches its
+`.then()`, PyTorch runs the callback immediately on the caller's thread,
+and its collectives are numbered as program-order ones. PowerSGD attaches
+its callbacks right after issuing, so the window is microseconds; ringlink
+cannot close it without changes in PyTorch.
+
+**Deterministic mode.** `RINGLINK_DETERMINISTIC=1` skips calibration and
+uses a fixed cost model, so the algorithm chosen for a size (and therefore
+the floating-point summation order) is the same on every run, not only on
+every rank. A message near the ring/doubling crossover could otherwise
+switch algorithm between runs depending on a startup measurement.
 
 ## Build and test
 
