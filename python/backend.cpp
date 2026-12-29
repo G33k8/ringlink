@@ -30,6 +30,7 @@
 // run the same collectives in the same order. Cost: one small all-gather
 // per collective, and no stream parallelism.
 #include <torch/extension.h>
+#include <pybind11/stl.h>
 #include <torch/csrc/distributed/c10d/Backend.hpp>
 #include <torch/csrc/distributed/c10d/Store.hpp>
 #include <torch/csrc/distributed/c10d/Work.hpp>
@@ -47,6 +48,7 @@
 #include <list>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <thread>
@@ -501,7 +503,70 @@ c10::intrusive_ptr<c10d::Backend> create(const c10::intrusive_ptr<c10d::Store>& 
 
 }  // namespace
 
+// Direct access to a Communicator, without torch.distributed: a process
+// group has a fixed size for its lifetime, while elastic training (M10)
+// rebuilds the communicator over a different set of ranks after a failure.
+class PyCommunicator {
+ public:
+  PyCommunicator(int rank, int world, const std::string& master_addr, int master_port, uint64_t job_id,
+                 int64_t timeout_ms, int64_t connect_timeout_ms, std::optional<std::array<double, 3>> model) {
+    ringlink::Options o = ringlink::Options::from_env();
+    o.rank = rank;
+    o.world = world;
+    o.master_addr = master_addr;
+    o.master_port = static_cast<uint16_t>(master_port);
+    o.job_id = job_id;
+    o.timeout = std::chrono::milliseconds(timeout_ms);
+    o.connect_timeout = std::chrono::milliseconds(connect_timeout_ms);
+    std::optional<ringlink::CostModel> known;
+    if (model) known = ringlink::CostModel{(*model)[0], (*model)[1], (*model)[2]};
+    py::gil_scoped_release nogil;  // rendezvous blocks; let other Python threads run
+    comm_ = std::make_unique<ringlink::Communicator>(o, known ? &*known : nullptr);
+  }
+
+  void allreduce(at::Tensor t, const std::string& op) {
+    check_tensor(t);
+    TORCH_CHECK(t.is_contiguous(), "ringlink: tensor must be contiguous");
+    ReduceOp rop = op == "sum" ? ReduceOp::sum : op == "max" ? ReduceOp::max : op == "min" ? ReduceOp::min
+                 : throw std::invalid_argument("op must be sum, max or min");
+    DataType dt = to_dtype(t);
+    py::gil_scoped_release nogil;
+    comm_->allreduce(t.data_ptr(), t.numel(), dt, rop);
+  }
+
+  void broadcast(at::Tensor t, int root) {
+    check_tensor(t);
+    TORCH_CHECK(t.is_contiguous(), "ringlink: tensor must be contiguous");
+    DataType dt = to_dtype(t);
+    py::gil_scoped_release nogil;
+    comm_->broadcast(t.data_ptr(), t.numel(), dt, root);
+  }
+
+  void barrier() {
+    py::gil_scoped_release nogil;
+    comm_->barrier();
+  }
+
+  int rank() const { return comm_->rank(); }
+  int world() const { return comm_->world(); }
+  std::array<double, 3> model() const { return {comm_->model().alpha, comm_->model().beta, comm_->model().gamma}; }
+
+ private:
+  std::unique_ptr<ringlink::Communicator> comm_;
+};
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("create_backend", &create, "Create a ringlink c10d backend",
         py::arg("store"), py::arg("rank"), py::arg("size"), py::arg("timeout_s"));
+  py::class_<PyCommunicator>(m, "Communicator")
+      .def(py::init<int, int, const std::string&, int, uint64_t, int64_t, int64_t,
+                    std::optional<std::array<double, 3>>>(),
+           py::arg("rank"), py::arg("world"), py::arg("master_addr"), py::arg("master_port"), py::arg("job_id"),
+           py::arg("timeout_ms") = 30000, py::arg("connect_timeout_ms") = 60000, py::arg("model") = py::none())
+      .def("allreduce", &PyCommunicator::allreduce, py::arg("tensor"), py::arg("op") = "sum")
+      .def("broadcast", &PyCommunicator::broadcast, py::arg("tensor"), py::arg("root") = 0)
+      .def("barrier", &PyCommunicator::barrier)
+      .def_property_readonly("rank", &PyCommunicator::rank)
+      .def_property_readonly("world", &PyCommunicator::world)
+      .def_property_readonly("model", &PyCommunicator::model);
 }

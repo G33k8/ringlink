@@ -134,7 +134,7 @@ void from_bf16(float* dst, const uint16_t* src, size_t count) {
   }
 }
 
-Communicator::Communicator(const Options& opts)
+Communicator::Communicator(const Options& opts, const CostModel* known)
     : t_(opts),
       algorithm_(opts.algorithm),
       segment_bytes_(opts.segment_bytes),
@@ -144,6 +144,8 @@ Communicator::Communicator(const Options& opts)
   // the model's prediction next to the measurement.
   if (opts.deterministic) {
     model_ = CostModel::pinned();
+  } else if (known) {
+    model_ = *known;
   } else if (world() > 1) {
     try {
       calibrate();

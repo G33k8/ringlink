@@ -57,7 +57,10 @@ const char* to_string(Algorithm a);
 
 class Communicator {
  public:
-  explicit Communicator(const Options& opts);
+  // `known`: a cost model measured earlier on the same network. Rebuilding
+  // a group after a failure (M10) then skips calibration, which takes
+  // seconds on a high-latency link.
+  explicit Communicator(const Options& opts, const CostModel* known = nullptr);
   ~Communicator();
 
   int rank() const { return t_.rank(); }
