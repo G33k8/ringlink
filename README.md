@@ -30,7 +30,8 @@ Measured on an emulated 8-node cluster (Docker, 1 Gbit/s links shaped with
   every run, by agreeing on collective order with logical ids.
 - **22% shorter training steps** from overlapping communication with
   backpropagation; **+57%** with PowerSGD compression; built-in bf16
-  compression trains **17% faster than Gloo with PyTorch's fp16 hook**.
+  compression trains **17% faster than Gloo with PyTorch's fp16 hook**;
+  int8 with error feedback trains 36% faster than uncompressed.
 - **≤46 ms** for every surviving node to detect a crashed one.
 - Bugs found and fixed along the way: a deadlock with PowerSGD and
   signed-overflow UB caught by UBSan (both now covered by tests), and a
@@ -55,6 +56,7 @@ all-reduce). Design and invariants: [`DESIGN.md`](DESIGN.md).
 | M8 | bf16 compression on the wire; LoRA vs full training | done |
 | M9 | Logical-id ordering for collectives issued from callbacks; deterministic mode | done |
 | M10 | Elastic membership: keep training when a node dies; DiLoCo and FedAvg over an emulated WAN | done |
+| M11 | int8 all-reduce, quantized once per owner, with error feedback | done |
 
 ## Architecture (M1)
 
@@ -113,6 +115,8 @@ naming the peer, never a hang.
 | Only the current group may form the next one | Close any round after a timeout | The timeout version split 8 workers into two independent groups |
 | Coordinator hands the group one cost model | Each rank reuses its own or calibrates | Calibration is a collective; mixed choices deadlocked |
 | Compare state hashes on every reconfiguration | Trust survivors to agree | A collective that completes on only some ranks left survivors one step apart |
+| int8 quantized once at each chunk's owner | Quantize the partial sum at every ring hop (as bf16 does) | Per-hop rounding compounds over p-1 hops at int8 precision | Ranks bit-identical; error within p half-steps |
+| Error feedback on by default | Off (9% faster) | A value that always rounds to zero is lost every call without it | Unit test: error 0.9 without, < 0.02 with |
 | Trusted-network threat model | TLS, peer auth | Same as NCCL and Gloo: training clusters run on a private network. Messages are still validated. |
 
 ## Collectives (M2)
@@ -237,8 +241,9 @@ line up.
 - **Small all-reduces are 4.2× faster** than with ring alone (1.98 → 0.47
   ms at 1 KB), and auto picks the faster algorithm at every measured size.
 - **The model's crossover is ~116 KB; the measured one lies between 64 KB
-  and 256 KB.** Predictions are within ~25% for small messages and ~10% for
-  large ones.
+  and 256 KB.** Predictions are within ~10% at 4 KB, 1 MB and 16 MB
+  and ~25% at 1 KB and 64 KB, but 55% too high at 16 KB and 42% too high at
+  256 KB. Choosing an algorithm only needs them ranked correctly.
 - **Calibration bug, found by this table.** The first calibration timed a
   loop of ring neighbour exchanges and reported α = 10 µs on a 113 µs link:
   once the loop is running each message has already arrived when it is
@@ -852,6 +857,79 @@ that aggregation survives dropout, not the model.
 Run it: `OUTER=diloco H=20 OUTER_STEPS=40 KILL_EVERY=45 scripts/elastic.sh 8
 100mbit 20ms kill -- python3 bench/diloco.py` (`none`, `kill` or `restart`);
 tests: `python tests/test_elastic.py`.
+
+## int8 compression with error feedback (M11)
+
+`RINGLINK_COMPRESS=int8` sends a quarter of the bytes of f32: each value as
+one signed byte, with one float scale per block of 256 values (scale =
+block max / 127).
+
+**Quantize once, at the owner.** bf16 (M8) rounds each partial sum at every
+ring hop, which is fine with 8 mantissa bits but not with int8: the error
+would compound over p-1 hops (EQuARX and ZeRO++ report the same). So the
+int8 path uses a different layout, the one 1-bit Adam and ZeRO++ use:
+
+1. Every rank sends each chunk straight to the rank that owns it, as int8
+   (p-1 rounds of pairwise exchange over the full mesh).
+2. The owner adds the p contributions in f32, in rank order, its own
+   exactly, and quantizes the sum **once**.
+3. The owner overwrites its own copy with the dequantized sum, so it holds
+   exactly what the others receive, and a ring all-gather of the int8 chunks
+   gives every rank the same bits.
+
+Each rank still sends about 2(p-1)/p of the buffer, now at one byte a value.
+
+**Error feedback** (Karimireddy et al., 2019). Rounding to 255 levels per
+block drops information; small gradients next to a large one round to zero
+every time and are lost. With error feedback each rank keeps what its
+rounding dropped, per chunk it sends and for the sum it owns, and adds it
+back before rounding the next call on the same buffer, so nothing is lost,
+only delayed. Residuals are keyed by buffer address and size: DDP's bucket
+buffers live for the whole run. `RINGLINK_EF=0` turns it off for
+comparison.
+
+Tests: quantization error at most half a step; ranks bit-identical at
+p = 3, 5, 8 (and not, when the owner keeps its unrounded sum); a value that
+always rounds to zero is recovered on average with error feedback (mean
+error < 0.02) and lost without it (error 0.9); only f32 sums are
+compressed.
+
+**Raw all-reduce** (8 ranks, 1 Gbit/s, ring, median):
+
+| Size | f32 | bf16 | int8 | int8 vs f32 | int8 vs bf16 |
+| --- | --- | --- | --- | --- | --- |
+| 256 KB | 3.88 ms | 1.92 ms | 2.01 ms | 1.9× | 0.95× |
+| 1 MB | 15.7 ms | 7.78 ms | 5.01 ms | **3.1×** | 1.55× |
+| 4 MB | 67.4 ms | 32.8 ms | 23.5 ms | **2.9×** | 1.4× |
+| 16 MB | 326 ms | 145 ms | 120 ms | **2.7×** | 1.2× |
+
+A quarter of the bytes does not give a 4× speedup: quantizing,
+dequantizing and the separate exchange and gather phases cost CPU time
+that a plain ring does not pay, and at 256 KB that overhead cancels the
+saving against bf16.
+
+**Training** (CIFAR-10 CNN, 8 ranks, 2 cores, 1 MB buckets, single runs):
+
+| | img/s | vs f32 |
+| --- | --- | --- |
+| f32 | 1,060 | – |
+| bf16 | 1,359 | +28% |
+| **int8 + error feedback** | **1,440** | **+36%** |
+| int8, no error feedback | 1,584 | +49% |
+
+Accuracy after 3 epochs on 4 ranks: int8 with error feedback 69.3%,
+without 70.3%, against 69.2% for f32 and 71.1% for bf16 (single runs, so
+equal within noise). int8 costs no accuracy here, and this short run shows
+no benefit from error feedback: this CNN's gradients quantize well. Error
+feedback's value is in the cases the unit test builds (small values beside
+a large one, which plain rounding zeroes every time), at a measured cost of
+~9% throughput for its extra passes over the buffer. It stays on by
+default because a silent bias is the worse failure.
+
+**DiLoCo over the emulated WAN** (8 workers, 100 Mbit/s, 20 ms, 15 outer
+steps): f32 82 s, bf16 72 s, int8 76 s, accuracy 36.6% / 37.7% / 36.4%.
+Here int8 is no faster than bf16: with H = 20 local steps between
+all-reduces, compute is most of the time and the saving is a few seconds.
 
 ## Build and test
 
