@@ -258,6 +258,63 @@ class ProcessGroupRinglink : public c10d::Backend {
     });
   }
 
+  // FSDP gathers flat parameters with all_gather_into_tensor (= this).
+  c10::intrusive_ptr<c10d::Work> _allgather_base(at::Tensor& output, at::Tensor& input,
+                                                 const c10d::AllgatherOptions& /*opts*/) override {
+    check_tensor(input);
+    check_tensor(output);
+    TORCH_CHECK(output.numel() == input.numel() * size_ && output.scalar_type() == input.scalar_type(),
+                "ringlink: output must hold world-size copies of the input");
+    TORCH_CHECK(output.is_contiguous(), "ringlink: output must be contiguous");
+    at::Tensor in = input, out = output;
+    DataType dt = to_dtype(in);
+    ringlink::Communicator* c = streams_[0]->comm.get();
+    return enqueue(c10d::OpType::_ALLGATHER_BASE, {out}, 0, {in, out}, false, [c, in, out, dt] {
+      at::Tensor ci = in.contiguous();
+      c->allgather(ci.data_ptr(), out.data_ptr(), ci.numel(), dt);
+    });
+  }
+
+  // FSDP reduce-scatters gradients with reduce_scatter_tensor (= this).
+  c10::intrusive_ptr<c10d::Work> _reduce_scatter_base(at::Tensor& output, at::Tensor& input,
+                                                      const c10d::ReduceScatterOptions& opts) override {
+    check_tensor(input);
+    check_tensor(output);
+    TORCH_CHECK(input.numel() == output.numel() * size_ && output.scalar_type() == input.scalar_type(),
+                "ringlink: input must hold world-size slices of the output");
+    TORCH_CHECK(output.is_contiguous(), "ringlink: output must be contiguous");
+    at::Tensor in = input, out = output;
+    DataType dt = to_dtype(in);
+    ReduceOp op = to_op(opts.reduceOp);
+    ringlink::Communicator* c = streams_[0]->comm.get();
+    return enqueue(c10d::OpType::_REDUCE_SCATTER_BASE, {out}, 0, {in, out}, false, [c, in, out, dt, op] {
+      at::Tensor ci = in.contiguous();
+      c->reduce_scatter(ci.data_ptr(), out.data_ptr(), out.numel(), dt, op);
+    });
+  }
+
+  // all_to_all_single with equal splits (mixture-of-experts dispatch).
+  c10::intrusive_ptr<c10d::Work> alltoall_base(at::Tensor& output, at::Tensor& input,
+                                               std::vector<int64_t>& output_splits,
+                                               std::vector<int64_t>& input_splits,
+                                               const c10d::AllToAllOptions& /*opts*/) override {
+    check_tensor(input);
+    check_tensor(output);
+    TORCH_CHECK(output_splits.empty() && input_splits.empty(),
+                "ringlink: all_to_all_single supports equal splits only");
+    TORCH_CHECK(input.numel() == output.numel() && input.numel() % size_ == 0 &&
+                    output.scalar_type() == input.scalar_type() && output.is_contiguous(),
+                "ringlink: all_to_all_single needs equal, contiguous input and output divisible by world size");
+    at::Tensor in = input, out = output;
+    DataType dt = to_dtype(in);
+    int world = size_;
+    ringlink::Communicator* c = streams_[0]->comm.get();
+    return enqueue(c10d::OpType::ALLTOALL_BASE, {out}, 0, {in, out}, false, [c, in, out, dt, world] {
+      at::Tensor ci = in.contiguous();
+      c->alltoall(ci.data_ptr(), out.data_ptr(), ci.numel() / world, dt);
+    });
+  }
+
   c10::intrusive_ptr<c10d::Work> barrier(const c10d::BarrierOptions& /*opts*/) override {
     ringlink::Communicator* c = streams_[0]->comm.get();
     return enqueue(c10d::OpType::BARRIER, {}, 0, {}, true, [c] { c->barrier(); });

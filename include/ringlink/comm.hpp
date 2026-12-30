@@ -14,7 +14,9 @@ namespace ringlink {
 
 enum class DataType : uint8_t { f32 = 1, f64 = 2, i32 = 3, i64 = 4 };
 enum class ReduceOp : uint8_t { sum = 1, max = 2, min = 3 };
-enum class Collective : uint8_t { allreduce = 1, reduce_scatter = 2, allgather = 3, broadcast = 4, barrier = 5 };
+enum class Collective : uint8_t {
+  allreduce = 1, reduce_scatter = 2, allgather = 3, broadcast = 4, barrier = 5, alltoall = 6
+};
 
 size_t dtype_size(DataType dt);
 const char* to_string(DataType dt);
@@ -59,6 +61,10 @@ struct CostModel {
   // cluster (100 us latency, 8 ns/byte, 0.05 ns/byte to reduce).
   static CostModel pinned() { return {100e-6, 8e-9, 5e-11}; }
   double recursive_doubling(size_t n, int p) const;
+  // Whether the all-at-once variant beats the ring for a reduction whose
+  // per-rank chunk is `chunk` bytes: while sending a chunk takes under two
+  // latencies (fitted to the M12 sweep, see Communicator::pick).
+  bool direct_wins(size_t chunk) const;
 };
 
 const char* to_string(Algorithm a);
@@ -83,6 +89,9 @@ class Communicator {
   void allgather(const void* in, void* out, size_t count, DataType dt);
   // Every rank ends with root's data.
   void broadcast(void* data, size_t count, DataType dt, int root);
+  // in: world blocks of `count` elements, block d for rank d; out: block s
+  // is what rank s sent to this rank.
+  void alltoall(const void* in, void* out, size_t count, DataType dt);
   void barrier();
 
   // Most recent collectives, oldest first.
@@ -106,6 +115,13 @@ class Communicator {
   void ring_reduce_scatter_bf16(float* buf, const std::vector<size_t>& bounds, ReduceOp op, uint32_t tag);
   void ring_allgather_bf16(float* buf, const std::vector<size_t>& bounds, uint32_t tag);
   void allreduce_int8(float* buf, size_t count, uint32_t tag);
+  void bruck_allgather(char* out, size_t count, size_t es, uint32_t tag);
+  void halving_reduce_scatter(char* work, size_t count, DataType dt, ReduceOp op, uint32_t tag);
+  void alltoall_bruck(const char* in, char* out, size_t count, size_t es, uint32_t tag);
+  Algorithm pick(size_t chunk) const;
+  void direct_allgather(char* out, size_t count, size_t es, uint32_t tag);
+  void direct_reduce_scatter(char* work, const std::vector<size_t>& bounds, DataType dt, ReduceOp op, uint32_t tag);
+  void direct_alltoall(const char* in, char* out, size_t block, uint32_t tag);
   void rd_allreduce(char* buf, size_t count, DataType dt, ReduceOp op, uint32_t tag);
   void calibrate();
 

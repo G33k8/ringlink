@@ -69,6 +69,7 @@ const char* to_string(Collective c) {
     case Collective::allgather: return "allgather";
     case Collective::broadcast: return "broadcast";
     case Collective::barrier: return "barrier";
+    case Collective::alltoall: return "alltoall";
   }
   return "?";
 }
@@ -87,6 +88,7 @@ const char* to_string(Algorithm a) {
     case Algorithm::automatic: return "auto";
     case Algorithm::ring: return "ring";
     case Algorithm::recursive_doubling: return "rd";
+    case Algorithm::direct: return "direct";
   }
   return "?";
 }
@@ -160,6 +162,8 @@ void dequantize_int8(float* dst, const uint8_t* src, size_t count) {
     for (size_t i = lo; i < hi; ++i) dst[i] = q[i] * scale;
   }
 }
+
+bool CostModel::direct_wins(size_t chunk) const { return chunk * beta < 2 * alpha; }
 
 Communicator::Communicator(const Options& opts, const CostModel* known)
     : t_(opts),
@@ -266,15 +270,24 @@ void Communicator::calibrate() {
   model_ = {params[0], params[1], params[2]};
 }
 
-Algorithm Communicator::choose(size_t bytes, DataType dt) const {
+// RINGLINK_ALGO applies to every collective: ring forces the bandwidth-
+// optimal variant, rd the single-port latency-optimal one (Bruck, recursive
+// halving/doubling), direct the all-at-once variant. Auto picks between
+// direct and ring only: in the M12 sweep (README, M12: 8 ranks,
+// 1 Gbit/s) rd was fastest in 1 of 32 cases, by 1%. Direct posts every transfer at once,
+// so it pays one or two rounds of latency instead of p-1; its p-1
+// concurrent flows also contend for the link, which costs about 10-15% at
+// large sizes when the owner must then reduce what arrived.
+//
+// For collectives without a reduction (all-gather, all-to-all) direct was
+// fastest at every size measured, so auto always uses it.
+// ponytail: measured at p=8 only; a large world may want ring for large blocks.
+Algorithm Communicator::pick(size_t chunk) const {
   if (algorithm_ != Algorithm::automatic) return algorithm_;
-  int p = world();
-  // Compression halves what the ring puts on the wire (doubling is not
-  // compressed: it is used for small, latency-bound messages).
-  size_t ring_bytes = dt != DataType::f32 ? bytes : compress_int8_ ? bytes / 4 : compress_bf16_ ? bytes / 2 : bytes;
-  return model_.recursive_doubling(bytes, p) < model_.ring(ring_bytes, p) ? Algorithm::recursive_doubling
-                                                                            : Algorithm::ring;
+  return model_.direct_wins(chunk) ? Algorithm::direct : Algorithm::ring;
 }
+
+Algorithm Communicator::choose(size_t bytes, DataType) const { return pick(bytes / world()); }
 
 // Every frame of a collective carries (sequence number, operation, dtype),
 // and the receiver checks it. Two ranks that disagree on what they are
@@ -587,7 +600,30 @@ void Communicator::allreduce(void* data, size_t count, DataType dt, ReduceOp op)
     if (p == 1) return;
     char* buf = static_cast<char*>(data);
     int64_t start = now_us();
-    if (choose(count * dtype_size(dt), dt) == Algorithm::recursive_doubling) {
+    Algorithm a = choose(count * dtype_size(dt), dt);
+    if (a == Algorithm::direct) {
+      // Direct reduce-scatter then direct all-gather: two rounds of latency,
+      // the ring's byte count. Each chunk is summed once, by its owner, so
+      // ranks still agree to the bit.
+      std::vector<size_t> bounds(p + 1);
+      for (int i = 0; i <= p; ++i) bounds[i] = count * i / p;
+      direct_reduce_scatter(buf, bounds, dt, op, tag);
+      size_t es = dtype_size(dt);
+      std::vector<Transport::Send> sends;
+      std::vector<Transport::Recv> recvs;
+      int r = rank();
+      for (int j = 0; j < p; ++j) {
+        if (j == r) continue;
+        sends.push_back({j, tag, buf + bounds[r] * es, (bounds[r + 1] - bounds[r]) * es});
+        recvs.push_back({j, tag, buf + bounds[j] * es, (bounds[j + 1] - bounds[j]) * es});
+      }
+      int64_t t0 = now_us();
+      t_.exchange(sends.data(), sends.size(), recvs.data(), recvs.size());
+      trace("exchange", t0);
+      trace("direct", start);
+      return;
+    }
+    if (a == Algorithm::recursive_doubling) {
       rd_allreduce(buf, count, dt, op, tag);
       trace("rd", start);
       return;
@@ -618,10 +654,19 @@ void Communicator::reduce_scatter(const void* in, void* out, size_t count, DataT
     size_t es = dtype_size(dt);
     std::vector<char> work(count * p * es);
     if (count) std::memcpy(work.data(), in, work.size());
+    bool pow2 = (p & (p - 1)) == 0;
     std::vector<size_t> bounds(p + 1);
     for (int i = 0; i <= p; ++i) bounds[i] = count * i;
-    if (p > 1) ring_reduce_scatter(work.data(), bounds, dt, op, tag);
-    if (count) std::memcpy(out, work.data() + bounds[rank()] * es, count * es);
+    Algorithm a = pick(count * es);
+    if (p == 1) {
+    } else if (a == Algorithm::direct) {
+      direct_reduce_scatter(work.data(), bounds, dt, op, tag);
+    } else if (a == Algorithm::recursive_doubling && pow2) {
+      halving_reduce_scatter(work.data(), count, dt, op, tag);
+    } else {
+      ring_reduce_scatter(work.data(), bounds, dt, op, tag);
+    }
+    if (count) std::memcpy(out, work.data() + count * rank() * es, count * es);
   });
 }
 
@@ -631,10 +676,189 @@ void Communicator::allgather(const void* in, void* out, size_t count, DataType d
     size_t es = dtype_size(dt);
     char* buf = static_cast<char*>(out);
     if (count) std::memmove(buf + count * rank() * es, in, count * es);
+    if (p == 1) return;
+    Algorithm a = algorithm_ == Algorithm::automatic ? Algorithm::direct : algorithm_;
+    if (a == Algorithm::direct) {
+      direct_allgather(buf, count, es, tag);
+      return;
+    }
+    if (a == Algorithm::recursive_doubling) {
+      bruck_allgather(buf, count, es, tag);
+      return;
+    }
     std::vector<size_t> bounds(p + 1);
     for (int i = 0; i <= p; ++i) bounds[i] = count * i;
-    if (p > 1) ring_allgather(buf, bounds, es, tag);
+    ring_allgather(buf, bounds, es, tag);
   });
+}
+
+void Communicator::alltoall(const void* in, void* out, size_t count, DataType dt) {
+  run(Collective::alltoall, dt, count, [&](uint32_t tag) {
+    int p = world(), r = rank();
+    size_t es = dtype_size(dt), block = count * es;
+    const char* src = static_cast<const char*>(in);
+    char* dst = static_cast<char*>(out);
+    if (block) std::memcpy(dst + r * block, src + r * block, block);
+    if (p == 1) return;
+    Algorithm a = algorithm_ == Algorithm::automatic ? Algorithm::direct : algorithm_;
+    if (a == Algorithm::direct) {
+      direct_alltoall(src, dst, block, tag);
+      return;
+    }
+    if (a == Algorithm::recursive_doubling) {
+      alltoall_bruck(src, dst, count, es, tag);
+      return;
+    }
+    // Pairwise exchange: in round k send to r+k and receive from r-k, so
+    // every block crosses the network exactly once.
+    for (int k = 1; k < p; ++k) {
+      int to = (r + k) % p, from = (r - k + p) % p;
+      int64_t start = now_us();
+      t_.sendrecv(to, tag, src + to * block, block, from, tag, dst + from * block, block);
+      trace("sendrecv", start);
+    }
+  });
+}
+
+// Direct variants: every transfer of the collective is posted at once over
+// the full mesh, so the whole exchange costs one round of latency. Each
+// rank still sends and receives the ring's byte count; what changes is that
+// p-1 flows share its link at once instead of one at a time.
+void Communicator::direct_allgather(char* out, size_t count, size_t es, uint32_t tag) {
+  int p = world(), r = rank();
+  size_t block = count * es;
+  std::vector<Transport::Send> sends;
+  std::vector<Transport::Recv> recvs;
+  for (int j = 0; j < p; ++j) {
+    if (j == r) continue;
+    sends.push_back({j, tag, out + r * block, block});
+    recvs.push_back({j, tag, out + j * block, block});
+  }
+  int64_t start = now_us();
+  t_.exchange(sends.data(), sends.size(), recvs.data(), recvs.size());
+  trace("exchange", start);
+}
+
+// Every rank sends chunk j to rank j at once; each owner adds the p
+// contributions in rank order (its own in place), so the result is computed
+// once, by one rank.
+void Communicator::direct_reduce_scatter(char* work, const std::vector<size_t>& bounds, DataType dt, ReduceOp op,
+                                         uint32_t tag) {
+  int p = world(), r = rank();
+  size_t es = dtype_size(dt), mine = bounds[r + 1] - bounds[r];
+  std::vector<char> incoming(p * mine * es);
+  std::vector<Transport::Send> sends;
+  std::vector<Transport::Recv> recvs;
+  for (int j = 0; j < p; ++j) {
+    if (j == r) continue;
+    sends.push_back({j, tag, work + bounds[j] * es, (bounds[j + 1] - bounds[j]) * es});
+    recvs.push_back({j, tag, incoming.data() + j * mine * es, mine * es});
+  }
+  int64_t start = now_us();
+  t_.exchange(sends.data(), sends.size(), recvs.data(), recvs.size());
+  trace("exchange", start);
+  // Rank order: start from rank 0's contribution so the summation order is
+  // fixed whichever rank owns the chunk.
+  char* own = work + bounds[r] * es;
+  if (mine) {
+    std::vector<char> acc(mine * es);
+    std::memcpy(acc.data(), r == 0 ? own : incoming.data(), mine * es);
+    for (int j = 1; j < p; ++j) reduce_into(acc.data(), j == r ? own : incoming.data() + j * mine * es, mine, dt, op);
+    std::memcpy(own, acc.data(), mine * es);
+  }
+}
+
+void Communicator::direct_alltoall(const char* in, char* out, size_t block, uint32_t tag) {
+  int p = world(), r = rank();
+  std::vector<Transport::Send> sends;
+  std::vector<Transport::Recv> recvs;
+  for (int j = 0; j < p; ++j) {
+    if (j == r) continue;
+    sends.push_back({j, tag, in + j * block, block});
+    recvs.push_back({j, tag, out + j * block, block});
+  }
+  int64_t start = now_us();
+  t_.exchange(sends.data(), sends.size(), recvs.data(), recvs.size());
+  trace("exchange", start);
+}
+
+// Bruck all-gather: rank r keeps its blocks in a buffer rotated so that
+// position j holds rank (r+j)'s block. In the step with distance d it sends
+// its first min(d, p-d) blocks to r-d and appends as many from r+d, so the
+// number of blocks it holds doubles each step: ceil(log2 p) steps for any p.
+void Communicator::bruck_allgather(char* out, size_t count, size_t es, uint32_t tag) {
+  int p = world(), r = rank();
+  size_t block = count * es;
+  std::vector<char> tmp(p * block);
+  if (block) std::memcpy(tmp.data(), out + r * block, block);
+  for (int d = 1; d < p; d <<= 1) {
+    size_t blocks = static_cast<size_t>(std::min(d, p - d));
+    int64_t start = now_us();
+    t_.sendrecv((r - d + p) % p, tag, tmp.data(), blocks * block, (r + d) % p, tag, tmp.data() + d * block,
+                blocks * block);
+    trace("sendrecv", start);
+  }
+  for (int j = 0; j < p; ++j) {
+    if (block) std::memcpy(out + ((r + j) % p) * block, tmp.data() + j * block, block);
+  }
+}
+
+// Recursive halving (power-of-two p): each step swaps half of the remaining
+// range with the partner across one bit and reduces the half it keeps, so
+// after log2(p) steps rank r holds the reduction of chunk r alone.
+void Communicator::halving_reduce_scatter(char* work, size_t count, DataType dt, ReduceOp op, uint32_t tag) {
+  int p = world(), r = rank();
+  size_t es = dtype_size(dt);
+  int lo = 0, hi = p;
+  scratch_.resize(p / 2 * count * es);
+  for (int mask = p / 2; mask >= 1; mask >>= 1) {
+    int half = (hi - lo) / 2;
+    bool upper = r & mask;
+    int keep_lo = upper ? lo + half : lo, send_lo = upper ? lo : lo + half;
+    size_t n = static_cast<size_t>(half) * count;
+    int64_t start = now_us();
+    t_.sendrecv(r ^ mask, tag, work + send_lo * count * es, n * es, r ^ mask, tag, scratch_.data(), n * es);
+    trace("sendrecv", start);
+    reduce_into(work + keep_lo * count * es, scratch_.data(), n, dt, op);
+    lo = keep_lo;
+    hi = keep_lo + half;
+  }
+}
+
+// Bruck all-to-all (Thakur, Rabenseifner & Gropp 2005): rotate the blocks so
+// position i holds the block for rank r+i; in the step with distance d send
+// every block whose position has bit d set to r+d, receiving into the same
+// positions from r-d; finally rank s's block for this rank is at position
+// r-s. ceil(log2 p) steps, each moving about half the blocks.
+void Communicator::alltoall_bruck(const char* in, char* out, size_t count, size_t es, uint32_t tag) {
+  int p = world(), r = rank();
+  size_t block = count * es;
+  std::vector<char> tmp(p * block), pack(p * block), unpack(p * block);
+  for (int i = 0; i < p; ++i) {
+    if (block) std::memcpy(tmp.data() + i * block, in + ((r + i) % p) * block, block);
+  }
+  for (int d = 1; d < p; d <<= 1) {
+    size_t n = 0;
+    for (int i = 0; i < p; ++i) {
+      if (i & d) {
+        if (block) std::memcpy(pack.data() + n * block, tmp.data() + i * block, block);
+        ++n;
+      }
+    }
+    int64_t start = now_us();
+    t_.sendrecv((r + d) % p, tag, pack.data(), n * block, (r - d + p) % p, tag, unpack.data(), n * block);
+    trace("sendrecv", start);
+    n = 0;
+    for (int i = 0; i < p; ++i) {
+      if (i & d) {
+        if (block) std::memcpy(tmp.data() + i * block, unpack.data() + n * block, block);
+        ++n;
+      }
+    }
+  }
+  for (int s = 0; s < p; ++s) {
+    if (block) std::memcpy(out + s * block, tmp.data() + ((r - s + p) % p) * block, block);
+  }
 }
 
 // Pipelined chain: root -> root+1 -> ... -> root-1. Data is cut into

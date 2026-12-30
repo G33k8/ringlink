@@ -10,7 +10,7 @@
 // its last rank is), reported as median with p5/p95 spread.
 //
 // Usage: ringlink_collective [op] [max_bytes] [csv_path]
-//   op: allreduce (default) | allgather | reduce_scatter | broadcast
+//   op: allreduce (default) | allgather | reduce_scatter | alltoall | broadcast
 #include <sys/resource.h>
 
 #include <algorithm>
@@ -61,6 +61,7 @@ int main(int argc, char** argv) {
       else if (op == "allgather") c.allgather(buf.data(), out.data(), slice, DataType::f32);
       else if (op == "reduce_scatter") c.reduce_scatter(buf.data(), out.data(), slice, DataType::f32, ReduceOp::sum);
       else if (op == "broadcast") c.broadcast(buf.data(), count, DataType::f32, 0);
+      else if (op == "alltoall") c.alltoall(buf.data(), out.data(), slice, DataType::f32);
       else { std::fprintf(stderr, "unknown op %s\n", op.c_str()); return 2; }
       if (i >= 0) times.push_back(std::chrono::duration<double, std::micro>(Clock::now() - start).count());
     }
@@ -69,10 +70,12 @@ int main(int argc, char** argv) {
     auto pct = [&](double q) { return times[static_cast<size_t>(q * (times.size() - 1))]; };
     double med = pct(0.5), algbw = bytes / med / 1e3, busbw = algbw * factor;
     if (c.rank() == 0) {
-      // Only allreduce has more than one algorithm; the others are ring.
-      Algorithm a = op == "allreduce" ? c.choose(bytes) : Algorithm::ring;
-      double pred = (a == Algorithm::recursive_doubling ? c.model().recursive_doubling(bytes, p)
-                                                        : c.model().ring(bytes, p)) * 1e6;
+      // The algorithm and prediction columns describe all-reduce only;
+      // other collectives choose their variant internally ("auto").
+      bool ar = op == "allreduce";
+      Algorithm a = ar ? c.choose(bytes) : Algorithm::automatic;
+      double pred = a == Algorithm::ring ? c.model().ring(bytes, p) * 1e6
+                    : a == Algorithm::recursive_doubling ? c.model().recursive_doubling(bytes, p) * 1e6 : 0;
       std::printf("%12zu %10.1f %10.1f %10.1f %10.1f %10.4f %10.4f %6s %12.1f\n", bytes, med, pct(0.05),
                   pct(0.95), pct(0.99), algbw, busbw, to_string(a), pred);
       if (csv) {

@@ -231,7 +231,8 @@ Options Options::from_env() {
     std::string algo = a;
     if (algo == "ring") o.algorithm = Algorithm::ring;
     else if (algo == "rd") o.algorithm = Algorithm::recursive_doubling;
-    else if (algo != "auto") fail("RINGLINK_ALGO must be auto, ring or rd, not " + algo);
+    else if (algo == "direct") o.algorithm = Algorithm::direct;
+    else if (algo != "auto") fail("RINGLINK_ALGO must be auto, ring, rd or direct, not " + algo);
   }
   long segment = env_long("RINGLINK_SEGMENT_BYTES", static_cast<long>(o.segment_bytes));
   if (segment <= 0) fail("RINGLINK_SEGMENT_BYTES must be positive");
@@ -366,103 +367,127 @@ void Transport::recv(int peer, uint32_t tag, void* buf, size_t len) {
 
 void Transport::sendrecv(int to, uint32_t stag, const void* sbuf, size_t slen,
                          int from, uint32_t rtag, void* rbuf, size_t rlen) {
+  Send sends[1] = {{to, stag, sbuf, slen}};
+  Recv recvs[1] = {{from, rtag, rbuf, rlen}};
+  exchange(sends, to == -1 ? 0 : 1, recvs, from == -1 ? 0 : 1);
+}
+
+// Progresses any number of sends and receives at once, each on its own
+// peer's socket, until all are done. sendrecv is the two-peer case; an
+// all-to-all posts every transfer at once (one round of latency instead of
+// p-1 sequential rounds).
+void Transport::exchange(const Send* sends, size_t nsends, const Recv* recvs, size_t nrecvs) {
   auto check_peer = [&](int p) {
     if (p < 0 || p >= world_ || p == rank_) fail("invalid peer " + std::to_string(p));
   };
-  bool sending = to != -1, receiving = from != -1;
-  if (sending) check_peer(to);
-  if (receiving) check_peer(from);
-
-  FrameHeader shdr{stag, 0, slen};
-  size_t sent = 0, send_total = sizeof shdr + slen;
-  FrameHeader rhdr{};
-  size_t got = 0, recv_total = sizeof rhdr + rlen;
+  struct SendState {
+    FrameHeader hdr;
+    size_t done;
+  };
+  struct RecvState {
+    FrameHeader hdr;
+    size_t done;
+  };
+  std::vector<SendState> ss(nsends);
+  std::vector<RecvState> rs(nrecvs);
+  for (size_t i = 0; i < nsends; ++i) {
+    check_peer(sends[i].peer);
+    ss[i] = {{sends[i].tag, 0, sends[i].len}, 0};
+  }
+  for (size_t i = 0; i < nrecvs; ++i) check_peer(recvs[i].peer), rs[i] = {{}, 0};
+  size_t pending = nsends + nrecvs;
   auto deadline = Clock::now() + timeout_;
+  std::vector<pollfd> pfds;
 
-  {
-    while (sending || receiving) {
-      bool progressed = false;
+  while (pending) {
+    bool progressed = false;
 
-      if (sending) {
-        // One gather-write covers header and payload, so a small message
-        // is a single syscall and a single TCP segment.
-        iovec iov[2];
-        int cnt = 0;
-        if (sent < sizeof shdr) {
-          iov[cnt++] = {reinterpret_cast<char*>(&shdr) + sent, sizeof shdr - sent};
-          if (slen) iov[cnt++] = {const_cast<void*>(sbuf), slen};
-        } else {
-          size_t off = sent - sizeof shdr;
-          iov[cnt++] = {const_cast<char*>(static_cast<const char*>(sbuf)) + off, slen - off};
-        }
-        msghdr msg{};
-        msg.msg_iov = iov;
-        msg.msg_iovlen = static_cast<size_t>(cnt);
-        ssize_t n = sendmsg(fds_[to], &msg, MSG_NOSIGNAL);
-        if (n > 0) {
-          sent += static_cast<size_t>(n);
-          progressed = true;
-          if (sent == send_total) sending = false;
-        } else if (errno != EAGAIN && errno != EINTR) {
-          fail_errno("send to rank " + std::to_string(to));
-        }
-      }
-
-      if (receiving) {
-        // Read the header alone first and validate it before any payload
-        // byte lands in the caller's buffer; then read straight into it.
-        char* dst;
-        size_t want;
-        if (got < sizeof rhdr) {
-          dst = reinterpret_cast<char*>(&rhdr) + got;
-          want = sizeof rhdr - got;
-        } else {
-          dst = static_cast<char*>(rbuf) + (got - sizeof rhdr);
-          want = recv_total - got;
-        }
-        ssize_t n = ::recv(fds_[from], dst, want, 0);
-        if (n > 0) {
-          got += static_cast<size_t>(n);
-          progressed = true;
-          if (got == sizeof rhdr && (rhdr.tag != rtag || rhdr.len != rlen)) {
-            throw MismatchError(
-                "ringlink: frame mismatch from rank " + std::to_string(from) + ": got tag " +
-                    std::to_string(rhdr.tag) + " len " + std::to_string(rhdr.len) +
-                    ", expected tag " + std::to_string(rtag) + " len " + std::to_string(rlen),
-                from, rhdr.tag, rhdr.len, rtag, rlen);
-          }
-          if (got == recv_total) receiving = false;
-        } else if (n == 0) {
-          fail("rank " + std::to_string(from) + " closed the connection (it exited or aborted after a failure)");
-        } else if (errno != EAGAIN && errno != EINTR) {
-          fail_errno("recv from rank " + std::to_string(from));
-        }
-      }
-
-      if (progressed || !(sending || receiving)) continue;
-
-      // Nothing moved: sleep until one of *this call's* sockets is ready.
-      // Only those sockets are watched, so a hangup on some other peer's
-      // connection cannot wake this loop. (The first version kept every
-      // peer in one epoll set; level-triggered epoll reports hangups even
-      // on sockets with no interest set, and a reset connection to an
-      // uninvolved rank made this loop spin and never reach its deadline.)
-      pollfd pfds[2];
-      nfds_t n = 0;
-      if (to != -1 && to == from) {
-        pfds[n++] = {fds_[to], static_cast<short>((sending ? POLLOUT : 0) | (receiving ? POLLIN : 0)), 0};
+    for (size_t i = 0; i < nsends; ++i) {
+      const Send& op = sends[i];
+      SendState& st = ss[i];
+      size_t total = sizeof st.hdr + op.len;
+      if (st.done == total) continue;
+      // One gather-write covers header and payload, so a small message
+      // is a single syscall and a single TCP segment.
+      iovec iov[2];
+      int cnt = 0;
+      if (st.done < sizeof st.hdr) {
+        iov[cnt++] = {reinterpret_cast<char*>(&st.hdr) + st.done, sizeof st.hdr - st.done};
+        if (op.len) iov[cnt++] = {const_cast<void*>(op.buf), op.len};
       } else {
-        if (sending) pfds[n++] = {fds_[to], POLLOUT, 0};
-        if (receiving) pfds[n++] = {fds_[from], POLLIN, 0};
+        size_t off = st.done - sizeof st.hdr;
+        iov[cnt++] = {const_cast<char*>(static_cast<const char*>(op.buf)) + off, op.len - off};
       }
-      int ready = poll(pfds, n, ms_left(deadline));
-      if (ready < 0 && errno != EINTR) fail_errno("poll");
-      if (ready == 0 || Clock::now() >= deadline) {
-        fail("timed out after " + std::to_string(timeout_.count()) + " ms (send to " +
-             std::to_string(to) + ", recv from " + std::to_string(from) + ")");
+      msghdr msg{};
+      msg.msg_iov = iov;
+      msg.msg_iovlen = static_cast<size_t>(cnt);
+      ssize_t n = sendmsg(fds_[op.peer], &msg, MSG_NOSIGNAL);
+      if (n > 0) {
+        st.done += static_cast<size_t>(n);
+        progressed = true;
+        if (st.done == total) --pending;
+      } else if (errno != EAGAIN && errno != EINTR) {
+        fail_errno("send to rank " + std::to_string(op.peer));
       }
-      // Hangup/error events fall through: the next send/recv reports them.
     }
+
+    for (size_t i = 0; i < nrecvs; ++i) {
+      const Recv& op = recvs[i];
+      RecvState& st = rs[i];
+      size_t total = sizeof st.hdr + op.len;
+      if (st.done == total) continue;
+      // Read the header alone first and validate it before any payload
+      // byte lands in the caller's buffer; then read straight into it.
+      char* dst;
+      size_t want;
+      if (st.done < sizeof st.hdr) {
+        dst = reinterpret_cast<char*>(&st.hdr) + st.done;
+        want = sizeof st.hdr - st.done;
+      } else {
+        dst = static_cast<char*>(op.buf) + (st.done - sizeof st.hdr);
+        want = total - st.done;
+      }
+      ssize_t n = ::recv(fds_[op.peer], dst, want, 0);
+      if (n > 0) {
+        st.done += static_cast<size_t>(n);
+        progressed = true;
+        if (st.done == sizeof st.hdr && (st.hdr.tag != op.tag || st.hdr.len != op.len)) {
+          throw MismatchError(
+              "ringlink: frame mismatch from rank " + std::to_string(op.peer) + ": got tag " +
+                  std::to_string(st.hdr.tag) + " len " + std::to_string(st.hdr.len) + ", expected tag " +
+                  std::to_string(op.tag) + " len " + std::to_string(op.len),
+              op.peer, st.hdr.tag, st.hdr.len, op.tag, op.len);
+        }
+        if (st.done == total) --pending;
+      } else if (n == 0) {
+        fail("rank " + std::to_string(op.peer) + " closed the connection (it exited or aborted after a failure)");
+      } else if (errno != EAGAIN && errno != EINTR) {
+        fail_errno("recv from rank " + std::to_string(op.peer));
+      }
+    }
+
+    if (progressed || !pending) continue;
+
+    // Nothing moved: sleep until one of *this call's* sockets is ready.
+    // Only those sockets are watched, so a hangup on some other peer's
+    // connection cannot wake this loop. (The first version kept every peer
+    // in one epoll set; level-triggered epoll reports hangups even on
+    // sockets with no interest set, and a reset connection to an uninvolved
+    // rank made this loop spin and never reach its deadline.)
+    pfds.clear();
+    for (size_t i = 0; i < nsends; ++i)
+      if (ss[i].done < sizeof ss[i].hdr + sends[i].len) pfds.push_back({fds_[sends[i].peer], POLLOUT, 0});
+    for (size_t i = 0; i < nrecvs; ++i)
+      if (rs[i].done < sizeof rs[i].hdr + recvs[i].len) pfds.push_back({fds_[recvs[i].peer], POLLIN, 0});
+    int ready = poll(pfds.data(), pfds.size(), ms_left(deadline));
+    if (ready < 0 && errno != EINTR) fail_errno("poll");
+    if (ready == 0 || Clock::now() >= deadline) {
+      std::string who;
+      for (size_t i = 0; i < nsends; ++i) who += " send to " + std::to_string(sends[i].peer);
+      for (size_t i = 0; i < nrecvs; ++i) who += " recv from " + std::to_string(recvs[i].peer);
+      fail("timed out after " + std::to_string(timeout_.count()) + " ms (" + who.substr(1) + ")");
+    }
+    // Hangup/error events fall through: the next send/recv reports them.
   }
 }
 

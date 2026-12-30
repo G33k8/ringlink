@@ -32,7 +32,10 @@ struct MismatchError : Error {
 
 // Which all-reduce algorithm to run. automatic picks per call from a cost
 // model calibrated at startup.
-enum class Algorithm { automatic, ring, recursive_doubling };
+// direct: every rank talks to every other at once over the full mesh (one
+// or two rounds of latency, ring's byte count), instead of the single-port
+// algorithms (ring, recursive doubling, Bruck) that talk to one peer at a time.
+enum class Algorithm { automatic, ring, recursive_doubling, direct };
 
 struct Options {
   int rank = 0;
@@ -85,6 +88,22 @@ class Transport {
   // The received frame must carry `rtag` and exactly `rlen` bytes.
   void sendrecv(int to, uint32_t stag, const void* sbuf, size_t slen,
                 int from, uint32_t rtag, void* rbuf, size_t rlen);
+
+  // Any number of sends and receives progressed together (one per peer
+  // socket), e.g. an all-to-all that starts every transfer at once.
+  struct Send {
+    int peer;
+    uint32_t tag;
+    const void* buf;
+    size_t len;
+  };
+  struct Recv {
+    int peer;
+    uint32_t tag;
+    void* buf;
+    size_t len;
+  };
+  void exchange(const Send* sends, size_t nsends, const Recv* recvs, size_t nrecvs);
 
   // Shuts every connection down. Peers blocked on this rank see the
   // connection close at once instead of each waiting out its own deadline,

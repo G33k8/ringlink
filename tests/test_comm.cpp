@@ -40,7 +40,7 @@ std::vector<size_t> counts_for(int world) {
 
 template <typename T>
 void check_allreduce(DataType dt) {
-  for (Algorithm algo : {Algorithm::ring, Algorithm::recursive_doubling})
+  for (Algorithm algo : {Algorithm::ring, Algorithm::recursive_doubling, Algorithm::direct})
   for (int world : kWorlds) {
     uint16_t port = free_port();
     rethrow_first(run_world(world, [&](int r) {
@@ -80,7 +80,8 @@ TEST(Allreduce, IntegerSumWrapsInsteadOfUndefinedBehaviour) {
 class BitwiseAgreement : public ::testing::TestWithParam<std::tuple<Algorithm, int>> {};
 
 INSTANTIATE_TEST_SUITE_P(Allreduce, BitwiseAgreement,
-                         ::testing::Combine(::testing::Values(Algorithm::ring, Algorithm::recursive_doubling),
+                         ::testing::Combine(::testing::Values(Algorithm::ring, Algorithm::recursive_doubling,
+                                                              Algorithm::direct),
                                             ::testing::Values(5, 6, 8)));
 
 TEST_P(BitwiseAgreement, IdenticalAcrossRanks) {
@@ -455,7 +456,7 @@ TEST(CostModel, DeterministicModeUsesThePinnedModel) {
     Communicator c(o);
     EXPECT_EQ(c.model().alpha, CostModel::pinned().alpha);
     EXPECT_EQ(c.model().beta, CostModel::pinned().beta);
-    EXPECT_EQ(c.choose(1024), Algorithm::recursive_doubling);
+    EXPECT_EQ(c.choose(1024), Algorithm::direct);
     EXPECT_EQ(c.choose(16 << 20), Algorithm::ring);
     float x = 1.f;
     c.allreduce(&x, 1, DataType::f32, ReduceOp::sum);
@@ -557,4 +558,47 @@ TEST(Int8, OnlyFloatSumIsCompressed) {
     c.allreduce(big.data(), big.size(), DataType::i64, ReduceOp::sum);
     for (int64_t v : big) ASSERT_EQ(v, 3 * (int64_t{1} << 40) + 3);
   }));
+}
+
+class BothVariants : public ::testing::TestWithParam<std::tuple<Algorithm, int>> {};
+INSTANTIATE_TEST_SUITE_P(Collectives, BothVariants,
+                         ::testing::Combine(::testing::Values(Algorithm::ring, Algorithm::recursive_doubling,
+                                                              Algorithm::direct),
+                                            ::testing::Values(1, 2, 3, 4, 5, 7, 8)));
+
+// ring forces each collective's bandwidth-optimal variant, recursive
+// doubling its latency-optimal one (Bruck all-gather, recursive-halving
+// reduce-scatter, Bruck all-to-all). Both must give the reference answer.
+TEST_P(BothVariants, AllgatherReduceScatterAlltoall) {
+  auto [algo, world] = GetParam();
+  uint16_t port = free_port();
+  rethrow_first(run_world(world, [&, algo = algo, world = world](int r) {
+    Communicator c(options(r, world, port, 10000, algo));
+    for (size_t n : {size_t{0}, size_t{1}, size_t{7}, size_t{1000}}) {
+      std::vector<int32_t> in(n), gathered(n * world, -1);
+      for (size_t i = 0; i < n; ++i) in[i] = value<int32_t>(r, i);
+      c.allgather(in.data(), gathered.data(), n, DataType::i32);
+      for (int src = 0; src < world; ++src)
+        for (size_t i = 0; i < n; ++i) ASSERT_EQ(gathered[src * n + i], value<int32_t>(src, i)) << "allgather";
+
+      std::vector<int32_t> full(n * world), mine(n, -1);
+      for (size_t i = 0; i < full.size(); ++i) full[i] = value<int32_t>(r, i);
+      c.reduce_scatter(full.data(), mine.data(), n, DataType::i32, ReduceOp::sum);
+      for (size_t i = 0; i < n; ++i) ASSERT_EQ(mine[i], (reduce_ref<int32_t>(world, r * n + i, ReduceOp::sum))) << "reduce_scatter";
+
+      // all-to-all: rank r sends block d to rank d; block value encodes (src, dst, i).
+      std::vector<int32_t> send(n * world), recv(n * world, -1);
+      for (int d = 0; d < world; ++d)
+        for (size_t i = 0; i < n; ++i) send[d * n + i] = static_cast<int32_t>((r * 100 + d) * 10000 + i);
+      c.alltoall(send.data(), recv.data(), n, DataType::i32);
+      for (int s = 0; s < world; ++s)
+        for (size_t i = 0; i < n; ++i) ASSERT_EQ(recv[s * n + i], static_cast<int32_t>((s * 100 + r) * 10000 + i)) << "alltoall";
+    }
+  }));
+}
+
+TEST(CostModel, DirectWinsWhileAChunkTakesUnderTwoLatencies) {
+  CostModel m{100e-6, 8e-9, 2e-10};
+  EXPECT_TRUE(m.direct_wins(8 << 10));    // 66 us to send: direct
+  EXPECT_FALSE(m.direct_wins(32 << 10));  // 262 us: ring
 }

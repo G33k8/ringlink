@@ -12,6 +12,7 @@ Env: RANK, WORLD_SIZE, MASTER_ADDR, MASTER_PORT (torchrun names) and
   LORA        rank r: freeze the ViT, train rank-r adapters on its
               attention and the classifier (default 0: full training)
   BUCKET_MB   DDP gradient bucket size        (default 25, DDP's own)
+  FSDP=1      shard with FullyShardedDataParallel (v1) instead of DDP
   HOOK        none | noop | fp16 | powersgd   (default none)
               noop skips communication entirely: the no-network upper bound.
   RINGLINK_SYNC=1 makes ringlink collectives block (no overlap).
@@ -127,7 +128,16 @@ net = cnn() if model_name == "cnn" else vit()
 if lora:
     net = with_lora(net, lora)
 grad_bytes = 4 * sum(p.numel() for p in net.parameters() if p.requires_grad)
-model = nn.parallel.DistributedDataParallel(net, bucket_cap_mb=bucket_mb)
+if os.environ.get("FSDP") == "1":
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+    from torch.distributed.fsdp.wrap import ModuleWrapPolicy
+
+    # One FSDP unit per conv/linear layer: per-layer all-gathers and
+    # reduce-scatters, the small-message pattern sharded training produces.
+    model = FSDP(net, device_id=torch.device("cpu"), use_orig_params=True,
+                 auto_wrap_policy=ModuleWrapPolicy({nn.Conv2d, nn.Linear}))
+else:
+    model = nn.parallel.DistributedDataParallel(net, bucket_cap_mb=bucket_mb)
 if hook == "noop":
     def noop(_, bucket):
         fut = torch.futures.Future()
@@ -175,13 +185,13 @@ images_per_s = timed_images / t.item() if t.item() else 0.0
 step_ms = sorted(step_times)[len(step_times) // 2] * 1e3 if step_times else 0.0
 
 accuracy = float("nan")
+model.eval()  # every rank evaluates: FSDP's forward is itself collective
+correct = 0
+with torch.no_grad():
+    for x, y in torch.utils.data.DataLoader(test_set, batch_size=500):
+        correct += (model(x).argmax(1) == y).sum().item()
+accuracy = correct / len(test_set)
 if rank == 0:
-    model.eval()
-    correct = 0
-    with torch.no_grad():
-        for x, y in torch.utils.data.DataLoader(test_set, batch_size=500):
-            correct += (model.module(x).argmax(1) == y).sum().item()
-    accuracy = correct / len(test_set)
     mode = "sync" if os.environ.get("RINGLINK_SYNC") == "1" else "async"
     if backend == "ringlink" and os.environ.get("RINGLINK_COMPRESS") == "bf16":
         mode += "+bf16"

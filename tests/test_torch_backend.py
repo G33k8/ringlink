@@ -45,6 +45,21 @@ def collectives(rank, world, port):
     dist.all_reduce(big)
     assert torch.all(big == sum(range(world)))
 
+    flat = torch.zeros(3 * world, dtype=torch.int64)
+    dist.all_gather_into_tensor(flat, torch.full((3,), rank, dtype=torch.int64))
+    assert torch.equal(flat, torch.arange(world).repeat_interleave(3))
+
+    out = torch.zeros(4)
+    dist.reduce_scatter_tensor(out, torch.arange(4 * world, dtype=torch.float32) + rank)
+    expected = torch.arange(4 * rank, 4 * rank + 4, dtype=torch.float32) * world + sum(range(world))
+    assert torch.equal(out, expected), (out, expected)
+
+    send = torch.tensor([rank * 10 + d for d in range(world) for _ in range(2)], dtype=torch.float32)
+    recv = torch.zeros_like(send)
+    dist.all_to_all_single(recv, send)
+    assert torch.equal(recv, torch.tensor([s * 10 + rank for s in range(world) for _ in range(2)],
+                                          dtype=torch.float32)), recv
+
     b = torch.full((5,), float(rank))
     dist.broadcast(b, src=1)
     assert torch.all(b == 1)
@@ -201,7 +216,39 @@ def powersgd_many_buckets(rank, world, port):
     dist.destroy_process_group()
 
 
+def fsdp(rank, world, port, backend, out):
+    # FSDP (v1) shards parameters, gathers them per layer for forward and
+    # backward, and reduce-scatters gradients.
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
+    dist.init_process_group(backend, init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world)
+    torch.manual_seed(0)
+    net = nn.Sequential(nn.Linear(32, 64), nn.ReLU(), nn.Linear(64, 64), nn.ReLU(), nn.Linear(64, 4))
+    model = FSDP(net, device_id=torch.device("cpu"), use_orig_params=True)
+    opt = torch.optim.SGD(model.parameters(), lr=0.1)
+    g = torch.Generator().manual_seed(rank)
+    for _ in range(5):
+        opt.zero_grad()
+        nn.functional.mse_loss(model(torch.randn(8, 32, generator=g)), torch.randn(8, 4, generator=g)).backward()
+        opt.step()
+    with FSDP.summon_full_params(model):
+        params = torch.cat([p.detach().flatten().clone() for p in model.parameters()])
+    if rank == 0:
+        torch.save(params, out)
+    dist.destroy_process_group()
+
+
 def main():
+    tmp = os.environ.get("TMPDIR", "/tmp")
+    got = {}
+    for backend in ("ringlink", "gloo"):
+        path = os.path.join(tmp, f"ringlink_fsdp_{backend}_{os.getpid()}.pt")
+        mp.spawn(fsdp, args=(WORLD, free_port(), backend, path), nprocs=WORLD)
+        got[backend] = torch.load(path, weights_only=True)
+        os.remove(path)
+    diff = (got["ringlink"] - got["gloo"]).abs().max().item()
+    assert torch.allclose(got["ringlink"], got["gloo"], atol=1e-5), diff
+    print(f"fsdp: matches gloo (max difference {diff:.1e})")
     mp.spawn(powersgd_many_buckets, args=(WORLD, free_port()), nprocs=WORLD)
     print("powersgd with many buckets, negotiated: ok")
     mp.spawn(callback_order, args=(WORLD, free_port(), True), nprocs=WORLD)
