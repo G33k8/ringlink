@@ -462,3 +462,99 @@ TEST(CostModel, DeterministicModeUsesThePinnedModel) {
     ASSERT_EQ(x, 3.f);
   }));
 }
+
+TEST(Int8, QuantizeKeepsBlockMaxAndHalfStepError) {
+  std::vector<float> x(600);
+  for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(0.1 * i) * (i < 256 ? 1.0f : 50.0f);
+  std::vector<uint8_t> packed(int8_packed_bytes(x.size()));
+  quantize_int8(packed.data(), x.data(), x.size());
+  std::vector<float> y(x.size());
+  dequantize_int8(y.data(), packed.data(), x.size());
+  for (size_t b = 0; b * kInt8Block < x.size(); ++b) {
+    size_t lo = b * kInt8Block, hi = std::min(x.size(), lo + kInt8Block);
+    float max = 0;
+    for (size_t i = lo; i < hi; ++i) max = std::max(max, std::abs(x[i]));
+    for (size_t i = lo; i < hi; ++i) ASSERT_LE(std::abs(y[i] - x[i]), max / 127 / 2 * 1.0001f) << i;
+  }
+  std::vector<float> zeros(10, 0.f), out(10, 1.f);
+  std::vector<uint8_t> pz(int8_packed_bytes(10));
+  quantize_int8(pz.data(), zeros.data(), 10);
+  dequantize_int8(out.data(), pz.data(), 10);
+  for (float v : out) ASSERT_EQ(v, 0.f);  // an all-zero block has scale 0, not NaN
+}
+
+TEST(Int8, CompressedAllreduceIsCloseAndBitwiseIdentical) {
+  for (int world : {3, 5, 8}) {
+    const size_t n = 50'001;
+    uint16_t port = free_port();
+    std::vector<std::vector<float>> results(world), inputs(world);
+    for (int r = 0; r < world; ++r) {
+      std::mt19937 rng(r);
+      std::uniform_real_distribution<float> dist(-1, 1);
+      inputs[r].resize(n);
+      for (float& x : inputs[r]) x = dist(rng);
+    }
+    rethrow_first(run_world(world, [&](int r) {
+      Options o = options(r, world, port, 10000, Algorithm::ring);
+      o.compress_int8 = true;
+      Communicator c(o);
+      std::vector<float> data = inputs[r];
+      c.allreduce(data.data(), n, DataType::f32, ReduceOp::sum);
+      results[r] = data;
+    }));
+    for (int r = 1; r < world; ++r) {
+      ASSERT_EQ(std::memcmp(results[0].data(), results[r].data(), n * 4), 0) << "world " << world << " rank " << r;
+    }
+    // Each sender's chunk is rounded once and the owner's sum once: p
+    // roundings of at most half a step (block max / 127 / 2) each.
+    for (size_t i = 0; i < n; ++i) {
+      double exact = 0;
+      for (int r = 0; r < world; ++r) exact += inputs[r][i];
+      ASSERT_LE(std::abs(results[0][i] - exact), (world + 1) * world / 127.0 / 2 + 1e-5) << "world " << world << " i " << i;
+    }
+  }
+}
+
+TEST(Int8, ErrorFeedbackRemovesTheBias) {
+  // One large value per block forces a coarse scale, so small values round
+  // to zero on every call. Without error feedback their contribution is
+  // lost every time; with it the leftover is carried into the next call,
+  // so the average over many calls converges to the exact sum.
+  const int world = 3, calls = 200;
+  const size_t n = 300;
+  for (bool ef : {true, false}) {
+    uint16_t port = free_port();
+    std::vector<double> mean_error(world);
+    rethrow_first(run_world(world, [&](int r) {
+      Options o = options(r, world, port, 10000, Algorithm::ring);
+      o.compress_int8 = true;
+      o.error_feedback = ef;
+      Communicator c(o);
+      std::vector<float> data(n);
+      double sum = 0;
+      for (int k = 0; k < calls; ++k) {
+        for (size_t i = 0; i < n; ++i) data[i] = i % 100 == 0 ? 127.f : 0.3f;
+        c.allreduce(data.data(), n, DataType::f32, ReduceOp::sum);
+        sum += data[1];  // exact value: 0.3 * world
+      }
+      mean_error[r] = std::abs(sum / calls - 0.3 * world);
+    }));
+    if (ef) EXPECT_LT(mean_error[0], 0.02) << "with error feedback";
+    else EXPECT_GT(mean_error[0], 0.5) << "without error feedback the small values vanish";
+  }
+}
+
+TEST(Int8, OnlyFloatSumIsCompressed) {
+  uint16_t port = free_port();
+  rethrow_first(run_world(3, [&](int r) {
+    Options o = options(r, 3, port, 10000, Algorithm::ring);
+    o.compress_int8 = true;
+    Communicator c(o);
+    std::vector<float> x(1000, static_cast<float>(r) + 0.123f);
+    c.allreduce(x.data(), x.size(), DataType::f32, ReduceOp::max);  // max is exact
+    for (float v : x) ASSERT_EQ(v, 2.123f);
+    std::vector<int64_t> big(1000, (int64_t{1} << 40) + r);
+    c.allreduce(big.data(), big.size(), DataType::i64, ReduceOp::sum);
+    for (int64_t v : big) ASSERT_EQ(v, 3 * (int64_t{1} << 40) + 3);
+  }));
+}
