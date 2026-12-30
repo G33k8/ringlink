@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "ringlink/transport.hpp"
@@ -26,6 +27,13 @@ void reduce_into(void* dst, const void* src, size_t count, DataType dt, ReduceOp
 // mantissa), rounded to nearest even. Same range as f32, ~3 decimal digits.
 void to_bf16(uint16_t* dst, const float* src, size_t count);
 void from_bf16(float* dst, const uint16_t* src, size_t count);
+
+// int8 with one float scale per block of kInt8Block values: scale = block
+// max / 127, value = round(x / scale). Packed as [scales][int8 values].
+constexpr size_t kInt8Block = 256;
+size_t int8_packed_bytes(size_t count);
+void quantize_int8(uint8_t* dst, const float* src, size_t count);
+void dequantize_int8(float* dst, const uint8_t* src, size_t count);
 
 // One entry of the flight recorder: what this rank was doing, and whether
 // it finished. Dumped on failure so ranks' histories can be lined up.
@@ -97,6 +105,7 @@ class Communicator {
   // The same two ring phases with bf16 on the wire (f32 sum only).
   void ring_reduce_scatter_bf16(float* buf, const std::vector<size_t>& bounds, ReduceOp op, uint32_t tag);
   void ring_allgather_bf16(float* buf, const std::vector<size_t>& bounds, uint32_t tag);
+  void allreduce_int8(float* buf, size_t count, uint32_t tag);
   void rd_allreduce(char* buf, size_t count, DataType dt, ReduceOp op, uint32_t tag);
   void calibrate();
 
@@ -118,6 +127,16 @@ class Communicator {
   Algorithm algorithm_;
   size_t segment_bytes_;
   bool compress_bf16_;
+  bool compress_int8_;
+  bool error_feedback_;
+  // Error-feedback residuals per buffer (keyed by address and size: DDP's
+  // bucket buffers live for the whole run). send: what this rank's rounding
+  // dropped from each chunk it sent; own: what rounding the sum of the
+  // chunk it owns dropped.
+  struct Residual {
+    std::vector<float> send, own;
+  };
+  std::unordered_map<uint64_t, Residual> residuals_;
   std::vector<uint16_t> wire_out_, wire_in_;
   CostModel model_;
   std::string trace_path_;

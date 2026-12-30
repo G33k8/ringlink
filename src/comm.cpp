@@ -134,11 +134,40 @@ void from_bf16(float* dst, const uint16_t* src, size_t count) {
   }
 }
 
+size_t int8_packed_bytes(size_t count) { return (count + kInt8Block - 1) / kInt8Block * 4 + count; }
+
+void quantize_int8(uint8_t* dst, const float* src, size_t count) {
+  size_t blocks = (count + kInt8Block - 1) / kInt8Block;
+  auto* q = reinterpret_cast<int8_t*>(dst + blocks * 4);
+  for (size_t b = 0; b < blocks; ++b) {
+    size_t lo = b * kInt8Block, hi = std::min(count, lo + kInt8Block);
+    float max = 0;
+    for (size_t i = lo; i < hi; ++i) max = std::max(max, std::abs(src[i]));
+    float scale = max / 127.0f;
+    std::memcpy(dst + b * 4, &scale, 4);
+    float inv = scale > 0 ? 1.0f / scale : 0.0f;
+    for (size_t i = lo; i < hi; ++i) q[i] = static_cast<int8_t>(std::nearbyint(src[i] * inv));
+  }
+}
+
+void dequantize_int8(float* dst, const uint8_t* src, size_t count) {
+  size_t blocks = (count + kInt8Block - 1) / kInt8Block;
+  auto* q = reinterpret_cast<const int8_t*>(src + blocks * 4);
+  for (size_t b = 0; b < blocks; ++b) {
+    float scale;
+    std::memcpy(&scale, src + b * 4, 4);
+    size_t lo = b * kInt8Block, hi = std::min(count, lo + kInt8Block);
+    for (size_t i = lo; i < hi; ++i) dst[i] = q[i] * scale;
+  }
+}
+
 Communicator::Communicator(const Options& opts, const CostModel* known)
     : t_(opts),
       algorithm_(opts.algorithm),
       segment_bytes_(opts.segment_bytes),
       compress_bf16_(opts.compress_bf16),
+      compress_int8_(opts.compress_int8),
+      error_feedback_(opts.error_feedback),
       trace_path_(opts.trace_path) {
   // Calibrate even when the algorithm is forced, so benchmarks can print
   // the model's prediction next to the measurement.
@@ -242,7 +271,7 @@ Algorithm Communicator::choose(size_t bytes, DataType dt) const {
   int p = world();
   // Compression halves what the ring puts on the wire (doubling is not
   // compressed: it is used for small, latency-bound messages).
-  size_t ring_bytes = compress_bf16_ && dt == DataType::f32 ? bytes / 2 : bytes;
+  size_t ring_bytes = dt != DataType::f32 ? bytes : compress_int8_ ? bytes / 4 : compress_bf16_ ? bytes / 2 : bytes;
   return model_.recursive_doubling(bytes, p) < model_.ring(ring_bytes, p) ? Algorithm::recursive_doubling
                                                                             : Algorithm::ring;
 }
@@ -430,6 +459,83 @@ void Communicator::ring_allgather_bf16(float* buf, const std::vector<size_t>& bo
   }
 }
 
+// int8 all-reduce, quantized once per owner (Tang et al.'s 1-bit Adam and
+// ZeRO++ use the same layout). Re-quantizing a partial sum at every ring
+// hop would compound the rounding error, so instead:
+//   1. every rank sends each chunk straight to the rank that owns it, as
+//      int8 (p-1 rounds of pairwise exchange over the full mesh);
+//   2. the owner adds the p contributions in f32, its own exactly, in rank
+//      order, and quantizes the sum once;
+//   3. the owner replaces its own copy with the dequantized sum (so it holds
+//      exactly what the others will receive), and a ring all-gather of the
+//      int8 chunks gives every rank the same bits.
+// Each rank sends about 2(p-1)/p * n bytes, a quarter of an f32 ring.
+// With error feedback each rank adds what its rounding dropped last time
+// (per chunk sent, and for the sum it owns) before rounding again, so small
+// values that round to zero still accumulate (Karimireddy et al., 2019).
+void Communicator::allreduce_int8(float* buf, size_t count, uint32_t tag) {
+  int p = world(), r = rank();
+  std::vector<size_t> bounds(p + 1);
+  for (int i = 0; i <= p; ++i) bounds[i] = count * i / p;
+  auto len = [&](int c) { return bounds[c + 1] - bounds[c]; };
+
+  Residual* res = nullptr;
+  if (error_feedback_) {
+    uint64_t key = reinterpret_cast<uintptr_t>(buf) ^ (static_cast<uint64_t>(count) << 48);
+    res = &residuals_[key];
+    if (res->send.size() != count) res->send.assign(count, 0.f), res->own.assign(len(r), 0.f);
+    for (size_t i = 0; i < count; ++i) buf[i] += res->send[i];
+  }
+
+  // 1. Quantize the chunks owned by others and exchange them pairwise.
+  std::vector<std::vector<uint8_t>> out(p), in(p);
+  for (int c = 0; c < p; ++c) {
+    if (c == r) continue;
+    out[c].resize(int8_packed_bytes(len(c)));
+    quantize_int8(out[c].data(), buf + bounds[c], len(c));
+    if (res) {
+      std::vector<float> back(len(c));
+      dequantize_int8(back.data(), out[c].data(), len(c));
+      for (size_t i = 0; i < len(c); ++i) res->send[bounds[c] + i] = buf[bounds[c] + i] - back[i];
+    }
+    in[c].resize(int8_packed_bytes(len(r)));
+  }
+  if (res) std::fill(res->send.begin() + bounds[r], res->send.begin() + bounds[r + 1], 0.f);
+  for (int k = 1; k < p; ++k) {
+    int to = (r + k) % p, from = (r - k + p) % p;
+    int64_t start = now_us();
+    t_.sendrecv(to, tag, out[to].data(), out[to].size(), from, tag, in[from].data(), in[from].size());
+    trace("sendrecv", start);
+  }
+
+  // 2. Sum the owned chunk in rank order and quantize it once.
+  std::vector<float> sum(len(r), 0.f), part(len(r));
+  for (int j = 0; j < p; ++j) {
+    if (j == r) {
+      for (size_t i = 0; i < len(r); ++i) sum[i] += buf[bounds[r] + i];
+    } else {
+      dequantize_int8(part.data(), in[j].data(), len(r));
+      for (size_t i = 0; i < len(r); ++i) sum[i] += part[i];
+    }
+  }
+  if (res) for (size_t i = 0; i < len(r); ++i) sum[i] += res->own[i];
+  std::vector<std::vector<uint8_t>> chunk(p);
+  for (int c = 0; c < p; ++c) chunk[c].resize(int8_packed_bytes(len(c)));
+  quantize_int8(chunk[r].data(), sum.data(), len(r));
+  dequantize_int8(buf + bounds[r], chunk[r].data(), len(r));  // 3. owner keeps what the others get
+  if (res) for (size_t i = 0; i < len(r); ++i) res->own[i] = sum[i] - buf[bounds[r] + i];
+
+  // Ring all-gather of the packed chunks, then dequantize into place.
+  int right = (r + 1) % p, left = (r + p - 1) % p;
+  for (int s = 0; s < p - 1; ++s) {
+    int si = ((r - s) % p + p) % p, ri = ((r - s - 1) % p + p) % p;
+    int64_t start = now_us();
+    t_.sendrecv(right, tag, chunk[si].data(), chunk[si].size(), left, tag, chunk[ri].data(), chunk[ri].size());
+    trace("sendrecv", start);
+    dequantize_int8(buf + bounds[ri], chunk[ri].data(), len(ri));
+  }
+}
+
 // Recursive doubling: in step k every rank swaps its whole buffer with the
 // rank whose id differs in bit k and reduces, so after log2(p) steps all
 // hold the total. Both partners compute op(a, b) and op(b, a), which are
@@ -489,6 +595,11 @@ void Communicator::allreduce(void* data, size_t count, DataType dt, ReduceOp op)
     // Counts need not divide evenly: chunk i is [count*i/p, count*(i+1)/p).
     std::vector<size_t> bounds(p + 1);
     for (int i = 0; i <= p; ++i) bounds[i] = count * i / p;
+    if (compress_int8_ && dt == DataType::f32 && op == ReduceOp::sum) {
+      allreduce_int8(reinterpret_cast<float*>(buf), count, tag);
+      trace("int8", start);
+      return;
+    }
     if (compress_bf16_ && dt == DataType::f32) {
       ring_reduce_scatter_bf16(reinterpret_cast<float*>(buf), bounds, op, tag);
       ring_allgather_bf16(reinterpret_cast<float*>(buf), bounds, tag);

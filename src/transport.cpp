@@ -238,10 +238,12 @@ Options Options::from_env() {
   o.segment_bytes = static_cast<size_t>(segment);
   if (const char* t = std::getenv("RINGLINK_TRACE")) o.trace_path = t;
   if (const char* d = std::getenv("RINGLINK_DETERMINISTIC")) o.deterministic = std::string(d) == "1";
+  if (const char* e = std::getenv("RINGLINK_EF")) o.error_feedback = std::string(e) != "0";
   if (const char* c = std::getenv("RINGLINK_COMPRESS")) {
     std::string mode = c;
     if (mode == "bf16") o.compress_bf16 = true;
-    else if (mode != "none") fail("RINGLINK_COMPRESS must be bf16 or none, not " + mode);
+    else if (mode == "int8") o.compress_int8 = true;
+    else if (mode != "none") fail("RINGLINK_COMPRESS must be bf16, int8 or none, not " + mode);
   }
   return o;
 }

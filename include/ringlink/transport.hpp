@@ -48,6 +48,11 @@ struct Options {
   size_t segment_bytes = 256 << 10;  // ring pipelining granularity
   // Send f32 all-reduce data as bf16 (half the bytes); sums stay f32.
   bool compress_bf16 = false;
+  // Send f32 sums as int8 with a scale per 256 values, quantized once by
+  // each chunk's owner (M11). error_feedback carries each rank's rounding
+  // error into the next call on the same buffer.
+  bool compress_int8 = false;
+  bool error_feedback = true;
   // Pin the cost model instead of calibrating, so the algorithm chosen for
   // a given size is the same on every run, not just on every rank.
   bool deterministic = false;
