@@ -102,10 +102,11 @@
 
   <h2>Small messages: pick a different algorithm</h2>
   <p>The ring needs 2(N−1) steps in sequence, and every step pays the network's
-    latency. For small messages that latency is all there is. <em>Recursive
-    doubling</em> needs only log₂N steps: machines swap everything with a partner
-    whose id differs in one bit. ringlink measures the network at startup and picks
-    the cheaper algorithm for each call from a cost model.</p>
+    latency. For small messages that latency is all there is. Every machine already
+    has a connection to every other one, so ringlink can instead send all of its
+    pieces at once (<em>direct</em>): one round of latency to scatter, one to gather.
+    ringlink measures the network at startup and switches from direct to the ring
+    once a piece takes longer to send than two round trips.</p>
   <div class="card">
     <p><strong>1 KB all-reduce, 8 machines, 1 Gbit/s links</strong></p>
     <div class="bars" id="small-bars"></div>
@@ -117,9 +118,11 @@
     <table>
       <thead><tr><th>Measurement (8 nodes, emulated 1 Gbit/s)</th><th>Gloo</th><th>ringlink</th></tr></thead>
       <tbody>
-        <tr><td>All-reduce, 1 KB</td><td>3.64 ms</td><td>0.47 ms</td></tr>
-        <tr><td>All-reduce, 64 KB</td><td>3.75 ms</td><td>1.63 ms</td></tr>
+        <tr><td>All-reduce, 1 KB</td><td>3.59 ms</td><td>0.35 ms</td></tr>
+        <tr><td>All-reduce, 64 KB</td><td>3.78 ms</td><td>1.13 ms</td></tr>
         <tr><td>All-reduce, 16 MB</td><td>325 ms</td><td>271 ms</td></tr>
+        <tr><td>All-gather, 4 KB (FSDP)</td><td>1.89 ms</td><td>0.18 ms</td></tr>
+        <tr><td>Mixture-of-experts layer, 64 tokens (all-to-all)</td><td>5.18 ms</td><td>1.02 ms</td></tr>
         <tr><td>DDP training, CIFAR-10, 1 MB buckets (images/s)</td><td>984</td><td>1,044</td></tr>
         <tr><td>DDP + PowerSGD compression, default buckets (images/s)</td><td>1,299</td><td>1,366</td></tr>
       </tbody>
@@ -152,9 +155,9 @@ renderNaive();
 
 // --- small message bars ---------------------------------------------------
 document.getElementById("small-bars").innerHTML = [
-  ["Gloo (ring)", 3.64, "bar gloo"], ["ringlink (auto)", 0.47, "bar"],
+  ["Gloo (ring)", 3.59, "bar gloo"], ["ringlink (auto)", 0.35, "bar"],
 ].map(([label, ms, cls]) =>
-  `<span>${label}</span><div class="${cls}" style="width:${ms / 3.64 * 100}%"></div>` +
+  `<span>${label}</span><div class="${cls}" style="width:${ms / 3.59 * 100}%"></div>` +
   `<span class="num">${ms.toFixed(2)} ms</span>`).join("");
 
 // --- ring animation -------------------------------------------------------
