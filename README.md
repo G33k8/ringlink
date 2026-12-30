@@ -23,6 +23,9 @@ Measured on an emulated 8-node cluster (Docker, 1 Gbit/s links shaped with
 - **Same bandwidth as Gloo for large ones** (both at the ceiling), and
   **6% higher DDP training throughput** on CIFAR-10 with two
   communication streams.
+- **Survives node failures without restarting**: training carries on with
+  the survivors and restarted nodes rejoin, losing 2.3× less time per
+  failure than restarting from a checkpoint, with bit-identical replicas.
 - **PowerSGD with many buckets works** (15 of 16 runs) where Gloo fails
   every run, by agreeing on collective order with logical ids.
 - **22% shorter training steps** from overlapping communication with
@@ -51,6 +54,7 @@ all-reduce). Design and invariants: [`DESIGN.md`](DESIGN.md).
 | M7 | Write-up, design doc, interactive visualization | done (real-machine reruns: todo) |
 | M8 | bf16 compression on the wire; LoRA vs full training | done |
 | M9 | Logical-id ordering for collectives issued from callbacks; deterministic mode | done |
+| M10 | Elastic membership: keep training when a node dies; DiLoCo and FedAvg over an emulated WAN | done |
 
 ## Architecture (M1)
 
@@ -105,6 +109,10 @@ naming the peer, never a hang.
 | Separate connect and per-collective timeouts | One timeout | A 2 s collective deadline killed startup of 8 containers that start ~4 s apart. |
 | Compress inside the ring (bf16, owner rounds its own chunk) | PyTorch's fp16 hook; bf16 without owner rounding | Works for any model without hooks and converts per segment; owner rounding keeps ranks bit-identical | +17% over Gloo + fp16 hook; bitwise test fails without the rounding |
 | Negotiate execution order by logical id (opt-in) | Complete futures in issue order (NCCL's behaviour); per-signature matching | Futures can't complete before the data arrives on a CPU; matching by tensor shape could pair two different same-shaped buckets | PowerSGD multi-bucket: 15/16 runs vs Gloo 0/10 |
+| Elastic layer outside torch.distributed, with a coordinator process | Shrink the c10d process group | A process group's size is fixed for its lifetime; DiLoCo needs only one all-reduce per outer step |
+| Only the current group may form the next one | Close any round after a timeout | The timeout version split 8 workers into two independent groups |
+| Coordinator hands the group one cost model | Each rank reuses its own or calibrates | Calibration is a collective; mixed choices deadlocked |
+| Compare state hashes on every reconfiguration | Trust survivors to agree | A collective that completes on only some ranks left survivors one step apart |
 | Trusted-network threat model | TLS, peer auth | Same as NCCL and Gloo: training clusters run on a private network. Messages are still validated. |
 
 ## Collectives (M2)
@@ -722,6 +730,128 @@ uses a fixed cost model, so the algorithm chosen for a size (and therefore
 the floating-point summation order) is the same on every run, not only on
 every rank. A message near the ring/doubling crossover could otherwise
 switch algorithm between runs depending on a startup measurement.
+
+## Surviving failures without restarting (M10)
+
+Until now a failure ended the job: every rank aborted and the job restarted
+from a checkpoint. M10 lets the survivors carry on and lets a restarted node
+back in.
+
+**Why not inside DDP.** A PyTorch process group has a fixed size for its
+whole life. So M10 exposes ringlink's communicator to Python directly
+(`ringlink._C.Communicator`) and builds elastic training on top of it,
+outside `torch.distributed`. The training method that suits this best is
+**DiLoCo** (Douillard et al., 2023): each worker takes H local optimizer
+steps, then all workers average their *pseudo-gradient* (global weights
+minus local weights) with one all-reduce and apply it with an outer
+optimizer. One all-reduce every H steps is easy to make survive a failure,
+and it suits slow networks. **FedAvg** is the same loop with outer learning
+rate 1 and no momentum, so one script (`bench/diloco.py`) runs both.
+
+**How membership works.**
+
+```
+ ┌──────────────┐  join / waiting?   ┌──────────────┐
+ │ coordinator  │◄───────────────────│ worker ×N    │  ringlink.Elastic
+ │ (one process)│───────────────────►│              │  ringlink._C.Communicator
+ └──────────────┘  rank, world,      └──────────────┘
+                   rank 0's address, epoch
+```
+
+- A small **coordinator** process (`python -m ringlink.coordinator`, the role
+  torchft calls a "lighthouse") knows the current group. Workers never
+  decide among themselves who is alive.
+- When a collective fails (a peer died: detected in milliseconds by abort
+  propagation, or at the deadline if it froze), each survivor drops its
+  ring and asks to join a new group. The coordinator closes the round when
+  every current member is back, or `--quorum-wait` seconds after the first
+  one asked (someone is missing), assigns new ranks, rank 0's address and a
+  new **epoch**, which becomes the ring's job id so old and new rings can
+  never connect.
+- Survivors rebuild the ring and raise `Reconfigured`; the training loop
+  drops the interrupted outer step. The survivors already hold identical
+  state, so nothing is copied.
+- A restarted process is a **newcomer**: it asks to join and waits. At the
+  group's next outer step, rank 0 asks the coordinator whether anyone is
+  waiting, tells everyone with a 1-element all-reduce, and the group
+  re-forms with the newcomer, who receives the global weights, outer
+  momentum and step counter by broadcast from a rank that was already there.
+
+**A split-brain bug, found on the cluster.** The first version ran the
+quorum timer from the moment *anyone* asked to join. A newcomer started it
+early; when the current members began rejoining at a sync point, the
+expired timer closed the round after only some had arrived, and the rest
+then formed a **second, independent group**: 8 workers split 5 + 3 and
+trained two different models (two different final checksums). Fix: only
+the current group can form the next one. The timer starts with the first
+*current member's* join, and newcomers or stragglers from older groups
+never start a group of their own. A test replays the exact sequence.
+
+**Three more bugs the experiments found**, each now covered by a test that
+failed before its fix:
+
+- **Calibration deadlock.** Calibrating the cost model is itself a
+  collective, so ranks must all calibrate or all skip it. Reusing the
+  survivors' model while a newcomer calibrated deadlocked them, and a
+  placeholder model made the newcomer pick a different algorithm for its
+  first all-reduce (the tag check caught it). Now members report their model
+  when they join and the coordinator hands the whole group one model, before
+  any collective runs. Rebuilding a ring dropped from 3.3 s to 0.14 s.
+- **Survivors that diverged.** A collective can complete on some ranks and
+  fail on others: a ring rank is done once it has every chunk. At the last
+  step of one run, two ranks finished, counted the step and exited, while
+  the rest saw the failure, discarded it and redid it: same step count,
+  different weights (2 of 8 checksums differed). Now each reconfiguration
+  compares a hash of every rank's state (one 4-element all-reduce of
+  min/max) and re-broadcasts from one rank if any differ; and ranks leave
+  only after a final empty collective succeeds, which changes no state, so
+  it is harmless if it completes on some ranks only.
+
+**Results.** 8 workers, CIFAR-10 CNN, emulated WAN (100 Mbit/s, 20 ms
+latency), one core each.
+
+Communicating less often (no failures):
+
+| Training | Local steps per worker | Wall time | Test accuracy |
+| --- | --- | --- | --- |
+| Synchronous (average every step) | 300 | 664 s | 46.7% |
+| DiLoCo, H = 20 | 300 | 82 s | 36.6% |
+| DiLoCo, H = 20, bf16 on the wire | 300 | 72 s | 37.7% |
+| DiLoCo, H = 20 | 800 | 220 s | 53.5% |
+
+For the same samples DiLoCo is **8× faster** but less accurate; for a third
+of the wall time it reaches a **higher** accuracy (53.5% vs 46.7%). With 300
+synchronous all-reduces of 9 MB, the slow network is the whole cost.
+
+Failures (DiLoCo, 40 outer steps, one random worker killed every 45 s and
+restarted 15 s later):
+
+| Recovery | Wall time | Failures | Time lost per failure | Accuracy | Final weights |
+| --- | --- | --- | --- | --- | --- |
+| None needed (no failures) | 245 s | 0 | – | 53.5% | 8 identical |
+| **Shrink, carry on, rejoin** | **297 s** | 6 | **8.7 s** | 53.6% | identical on all 7 that finished* |
+| Restart everyone from the last checkpoint | 402 s | 8 | 19.6 s | 54.0% | 8 identical |
+
+\* The last victim was still restarting when training ended.
+
+Each reconfiguration, broken down: **shrink ≈ 2.8 s** (2 s of it is the
+coordinator's quorum wait for stragglers, 0.14 s rebuilding the ring, 0.65 s
+hashing and comparing state); **rejoin ≈ 2.4 s** (2.2 s broadcasting 18 MB
+of weights and momentum to the newcomer). The rest of the time lost per
+failure is the discarded outer step (~5.5 s of compute). Restarting pays
+process start-up, rendezvous and calibration for every worker on every
+failure, and the checkpoint save each step.
+
+**FedAvg** (same script, outer learning rate 1, two classes per client, 40
+rounds) completed with client dropout every 45 s, all members ending with
+identical weights. Its accuracy is low with or without dropout (21.5% / 14.8%):
+with H = 20 local steps on two classes each, clients drift towards their own
+classes, the known non-IID problem in federated learning. The point here is
+that aggregation survives dropout, not the model.
+
+Run it: `OUTER=diloco H=20 OUTER_STEPS=40 KILL_EVERY=45 scripts/elastic.sh 8
+100mbit 20ms kill -- python3 bench/diloco.py` (`none`, `kill` or `restart`);
+tests: `python tests/test_elastic.py`.
 
 ## Build and test
 
