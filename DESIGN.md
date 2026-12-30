@@ -113,5 +113,10 @@ allocation. Integers are native-endian: the cluster is assumed homogeneous
 - **Sync mode with comm hooks.** `RINGLINK_SYNC=1` runs collectives in the
   calling thread; a hook that issues collectives from a callback would
   then share a Communicator across threads. Use async mode with hooks.
-- **No elastic membership.** A failure ends the communicator; recovery is a
-  restart from a checkpoint.
+- **Elastic membership only outside torch.distributed.** DDP's process
+  group still ends on a failure; the elastic layer (`ringlink.Elastic`)
+  serves training loops that call it directly, such as DiLoCo and FedAvg.
+  The coordinator is a single process: if it dies, running groups carry on
+  but cannot reconfigure.
+- **The quorum wait is a trade-off**: shorter recovers faster but can drop a
+  slow but healthy member (it rejoins at the next sync point).
