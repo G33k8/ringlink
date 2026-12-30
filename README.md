@@ -18,8 +18,10 @@ there are. ringlink is that machinery.
 Measured on an emulated 8-node cluster (Docker, 1 Gbit/s links shaped with
 `tc netem`), against PyTorch's Gloo backend under identical conditions:
 
-- **7.5× lower latency than Gloo for small all-reduces**: a calibrated cost
-  model switches between ring and recursive doubling per call.
+- **10× lower latency than Gloo for small all-reduces and all-gathers**
+  (20× for reduce-scatter): every transfer goes out at once over the full
+  mesh, and a calibrated rule switches to the ring for large messages.
+  Mixture-of-experts layers run **5× faster** at small token counts.
 - **Same bandwidth as Gloo for large ones** (both at the ceiling), and
   **6% higher DDP training throughput** on CIFAR-10 with two
   communication streams.
@@ -57,6 +59,7 @@ all-reduce). Design and invariants: [`DESIGN.md`](DESIGN.md).
 | M9 | Logical-id ordering for collectives issued from callbacks; deterministic mode | done |
 | M10 | Elastic membership: keep training when a node dies; DiLoCo and FedAvg over an emulated WAN | done |
 | M11 | int8 all-reduce, quantized once per owner, with error feedback | done |
+| M12 | Latency-optimal all-gather, reduce-scatter and all-to-all; FSDP and mixture-of-experts | done |
 
 ## Architecture (M1)
 
@@ -203,7 +206,9 @@ local reduction, then take the maximum across ranks with a tiny
 all-reduce. Every rank therefore holds the same model and makes the same
 choice for the same size, which is required: two ranks running different
 algorithms would deadlock or exchange garbage (the tag check would catch
-it). `RINGLINK_ALGO=ring|rd` overrides the choice.
+it). `RINGLINK_ALGO=ring|rd` overrides the choice. (M12 later measured an
+all-at-once variant that beats recursive doubling; `auto` now picks
+between that and the ring.)
 
 **Non-power-of-two worlds** (MPICH's scheme). With p₂ the largest power of
 two ≤ p and rem = p − p₂, the first 2·rem ranks pair up: each even one
@@ -930,6 +935,104 @@ default because a silent bias is the worse failure.
 steps): f32 82 s, bf16 72 s, int8 76 s, accuracy 36.6% / 37.7% / 36.4%.
 Here int8 is no faster than bf16: with H = 20 local steps between
 all-reduces, compute is most of the time and the saving is a few seconds.
+
+## Latency-optimal collectives beyond all-reduce (M12)
+
+M3 gave all-reduce a choice between a bandwidth-optimal ring and a
+latency-optimal algorithm. Sharded training (FSDP) and mixture-of-experts
+lean on the *other* collectives, often with small messages, so M12 does the
+same for them, and adds all-to-all:
+
+| Collective | Bandwidth-optimal | Latency-optimal | Steps |
+| --- | --- | --- | --- |
+| all-gather | ring | **Bruck**: every step doubles the blocks held | p-1 → ceil(log₂p), same bytes |
+| reduce-scatter | ring | **recursive halving** (power-of-two p): swap and reduce half the remaining range with the partner across one bit | p-1 → log₂p, same bytes |
+| all-to-all | **pairwise exchange**: round k sends to r+k | **Bruck**: step with distance d forwards every block whose position has bit d set | p-1 → ceil(log₂p), ~half the blocks per step |
+
+On paper Bruck and recursive halving send the ring's bytes in fewer steps,
+so they should win at every size. **Measured, they don't** (8 ranks,
+1 Gbit/s, 100 µs): at 4 MB Bruck all-gather took 49 ms
+against the ring's 33 ms. The model charges each step one α plus its bytes,
+but a step that sends 4× more data waits on the slowest of its partners,
+and per-step skew compounds. (Disabling TCP's slow-start-after-idle, the
+first suspect, changed nothing.)
+
+The measurement that mattered came from Gloo: it beat both of our
+all-to-alls on small messages (0.40 vs 0.48 ms) by posting every transfer at
+once. So M12 adds a third variant, **direct**: every send and receive of
+the collective goes out together over the full mesh through a multi-peer
+`Transport::exchange` (`sendrecv` is now its two-peer case). It pays one
+round of latency (two for all-reduce: direct reduce-scatter, then direct
+all-gather), sends the ring's byte count, and each chunk is still reduced
+once, by its owner, in rank order, so ranks stay bit-identical.
+
+Median time in µs, every variant forced, 8 ranks
+(`RINGLINK_ALGO=ring|rd|direct scripts/cluster.sh 8 1gbit 100us --
+build/ringlink_collective <op> 16777216`; Gloo: `python3
+bench/gloo_allreduce.py 16777216 - <op>`):
+
+| Collective | size | ring | rd (Bruck / halving / doubling) | **direct** | Gloo |
+| --- | --- | ---: | ---: | ---: | ---: |
+| all-reduce | 4 KB | 1873 | 489 | **355** | 3584 |
+| all-reduce | 64 KB | 1868 | 1630 | **1131** | 3779 |
+| all-reduce | 16 MB | **273 ms** | 515 ms | 302 ms | 306 ms |
+| all-gather | 4 KB | 978 | 456 | **179** | 1892 |
+| all-gather | 16 MB | 146 ms | 175 ms | **129 ms** | 166 ms |
+| reduce-scatter | 4 KB | 977 | 447 | **179** | 3626 |
+| reduce-scatter | 16 MB | **136 ms** | 167 ms | 155 ms | 334 ms |
+| all-to-all | 4 KB | 919 | 472 | **179** | 408 |
+| all-to-all | 16 MB | 188 ms | 314 ms | **129 ms** | 156 ms |
+
+What the table says, and the rule `auto` now follows:
+
+- **The single-port latency-optimal algorithms almost never won** (1 of
+  32 cases, by 1%). Direct beats them at small sizes and the ring at large
+  ones. They stay available as `RINGLINK_ALGO=rd`.
+- **All-gather and all-to-all: always direct.** With nothing to reduce,
+  p-1 concurrent flows keep the link as busy as the ring does. Direct is
+  fastest everywhere except around 1 MB, where the ring is 9% faster; a
+  size rule would cost more above it (all-to-all at 16 MB: ring 188 ms,
+  direct 129 ms).
+- **All-reduce and reduce-scatter: direct while a chunk takes under 2α to
+  send, ring after.** Here direct is 10–15% slower at large sizes: the
+  concurrent flows contend, and the owner can only start reducing once
+  chunks arrive, while the ring overlaps reduction with the next transfer.
+  The crossover (between 64 KB and 256 KB here) is the calibrated rule
+  `chunk·β < 2α`; with `auto` the sweep picks direct up to 64 KB and the
+  ring from 256 KB, the faster variant at every size.
+
+Against Gloo at small sizes: all-reduce **10×**, all-gather **10×**,
+reduce-scatter **20×** (Gloo's reduce-scatter takes as long as its
+all-reduce), all-to-all **2.3×**. At 16 MB ringlink is faster on every
+collective, from 12% (all-reduce) to 2.5× (reduce-scatter).
+
+`RINGLINK_ALGO=ring|rd|direct` forces one variant for every collective;
+`auto` (the default) follows the rule above.
+
+The PyTorch backend gains the entry points FSDP and MoE layers call:
+`all_gather_into_tensor`, `reduce_scatter_tensor` and `all_to_all_single`
+(equal splits). FSDP (v1) training on ringlink gives exactly the same
+weights as on Gloo in the test.
+
+**Mixture of experts** (`bench/moe.py`: route tokens with all-to-all, run
+the local expert, all-to-all back; 8 ranks, dim 64):
+
+| tokens per rank | ringlink layer | Gloo layer | |
+| ---: | ---: | ---: | --- |
+| 64 | 1.02 ms | 5.18 ms | **5.1×** |
+| 256 | 1.75 ms | 4.84 ms | 2.8× |
+| 1024 | 7.63 ms | 9.46 ms | 1.24× |
+| 4096 | 28.9 ms | 29.0 ms | tie (bandwidth-bound) |
+
+**FSDP** (`FSDP=1 bench/train_cifar.py`, 8 ranks × 2 cores): 568 vs 542
+images/s on Gloo (+5%); the gradients are big enough that both are
+bandwidth-bound and the ring is chosen.
+
+| Decision | Alternatives | Why | Evidence |
+| --- | --- | --- | --- |
+| Add an all-at-once (direct) variant | Only the textbook single-port algorithms | They assume one transfer at a time; a full TCP mesh can overlap all of them | Direct fastest for every collective at small sizes |
+| `auto` chooses direct vs ring by a measured rule | Keep choosing by the α-β model | The model predicted Bruck/halving win everywhere; measurements disagreed | rd fastest in 1 of 32 measured cases, by 1% |
+| Keep Bruck, halving, recursive doubling behind `RINGLINK_ALGO=rd` | Delete them | They are the standard baselines, and the finding needs them to be reproducible | Table above |
 
 ## Build and test
 
