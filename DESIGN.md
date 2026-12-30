@@ -61,7 +61,8 @@ allocation. Integers are native-endian: the cluster is assumed homogeneous
    assignment depends only on the call count. Nothing depends on timing or
    memory addresses, which differ between ranks.
 3. **Ranks agree to the bit.** Each ring chunk is summed once along one
-   path, then copied; recursive-doubling partners compute a+b and b+a,
+   path, then copied; in the direct variant each chunk's owner sums what
+   arrives in rank order; recursive-doubling partners compute a+b and b+a,
    which IEEE arithmetic makes identical. DDP replicas therefore never
    drift. max/min propagate NaN regardless of argument order (as torch
    does); the one exception left is max(+0, −0), where partners may keep
@@ -85,7 +86,9 @@ allocation. Integers are native-endian: the cluster is assumed homogeneous
 | `poll()` on the call's own sockets | One level-triggered epoll set for all peers (first version) | epoll reported hangups on uninvolved peers' sockets, so waits spun and skipped their deadline | Review repro: 500 ms timeout fired at 4.8 s; regression test |
 | Header read before payload | One `readv` | A bad frame never touches the caller's buffer | Mismatch tests |
 | `TCP_NODELAY` | Nagle | Nagle delays small frames waiting for ACKs | Small-message latency |
-| Ring for large, recursive doubling for small, chosen per call by a calibrated α-β-γ model | Fixed thresholds | Adapts to the network; predictions can be checked | 4.2× at 1 KB; auto optimal at every measured size |
+| Ring for large, recursive doubling for small, chosen per call by a calibrated α-β-γ model (M3) | Fixed thresholds | Adapts to the network; predictions can be checked | 4.2× at 1 KB; auto optimal at every measured size |
+| All-at-once (direct) variant replaces recursive doubling / Bruck in `auto` (M12) | Keep the single-port log-step algorithms | A full TCP mesh can run every transfer of a collective at once: one or two latencies instead of log₂p | Direct fastest at small sizes for all four collectives; rd fastest in 1 of 32 cases |
+| Direct vs ring for reductions: direct while chunk·β < 2α | α-β model comparison | The model ignores flow contention and lost reduction overlap; the rule is fitted to the sweep | `auto` matches the fastest variant at every measured size |
 | Calibrate α by pairwise ping-pong | Ring-exchange loop | The loop pipelines and measured 10 µs on a 113 µs link | M3 calibration bug |
 | 256 KB pipeline segments | 64 KB, 1 MB, none | Small: syscall cost; large: lost overlap | 10 Gbit/s sweep: 123 / 105 / 113 ms |
 | Two streams, round-robin by call count | One progress thread | One thread serialised DDP buckets and lost to Gloo by 4% | 2 streams: +6% over Gloo |
