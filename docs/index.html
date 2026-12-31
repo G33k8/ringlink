@@ -123,6 +123,7 @@
         <tr><td>All-reduce, 16 MB</td><td>325 ms</td><td>271 ms</td></tr>
         <tr><td>All-gather, 4 KB (FSDP)</td><td>1.89 ms</td><td>0.18 ms</td></tr>
         <tr><td>Mixture-of-experts layer, 64 tokens (all-to-all)</td><td>5.18 ms</td><td>1.02 ms</td></tr>
+        <tr><td>All-reduce, 16 MB, one node on a 4× slower link</td><td>1,000 ms</td><td>593 ms</td></tr>
         <tr><td>DDP training, CIFAR-10, 1 MB buckets (images/s)</td><td>984</td><td>1,044</td></tr>
         <tr><td>DDP + PowerSGD compression, default buckets (images/s)</td><td>1,299</td><td>1,366</td></tr>
       </tbody>
