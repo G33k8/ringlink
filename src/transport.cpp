@@ -238,6 +238,24 @@ Options Options::from_env() {
   if (segment <= 0) fail("RINGLINK_SEGMENT_BYTES must be positive");
   o.segment_bytes = static_cast<size_t>(segment);
   if (const char* t = std::getenv("RINGLINK_TRACE")) o.trace_path = t;
+  if (const char* s = std::getenv("RINGLINK_SLOW_RANK")) {
+    std::string v = s;
+    if (v == "none") {
+      o.detect_slow_ranks = false;
+    } else if (v != "auto") {  // a comma-separated list, e.g. 3 or 2,5
+      for (size_t at = 0; at <= v.size();) {
+        size_t end = std::min(v.find(',', at), v.size());
+        char* stop = nullptr;
+        std::string item = v.substr(at, end - at);
+        long r = std::strtol(item.c_str(), &stop, 10);
+        if (item.empty() || *stop) fail("RINGLINK_SLOW_RANK must be auto, none or ranks like 2,5, not " + v);
+        o.slow_ranks.push_back(static_cast<int>(r));
+        at = end + 1;
+      }
+    }
+  }
+  if (const char* side = std::getenv("RINGLINK_SLOW_SIDE")) o.slow_downlinks = std::string(side) == "down";
+  o.remeasure_every = static_cast<int>(env_long("RINGLINK_REMEASURE_EVERY", o.remeasure_every));
   if (const char* d = std::getenv("RINGLINK_DETERMINISTIC")) o.deterministic = std::string(d) == "1";
   if (const char* e = std::getenv("RINGLINK_EF")) o.error_feedback = std::string(e) != "0";
   if (const char* c = std::getenv("RINGLINK_COMPRESS")) {

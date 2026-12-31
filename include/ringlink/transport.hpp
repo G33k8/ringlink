@@ -59,6 +59,19 @@ struct Options {
   // Pin the cost model instead of calibrating, so the algorithm chosen for
   // a given size is the same on every run, not just on every rank.
   bool deterministic = false;
+  // Ranks behind slower links than the rest (M13). Large all-reduces then
+  // keep the ring among the other ranks and move only each slow rank's own
+  // data over its link, once each way. Left empty with detect_slow_ranks,
+  // calibration times every link in both directions and picks the ranks
+  // at least 1.5x as slow as the median, and re-measures every
+  // remeasure_every large all-reduces (0: never) so a link that slows
+  // down or recovers later is noticed.
+  std::vector<int> slow_ranks;
+  // Named ranks are slow on their downlink, not their uplink: they then
+  // receive results as one flow (RINGLINK_SLOW_SIDE=down).
+  bool slow_downlinks = false;
+  bool detect_slow_ranks = true;
+  int remeasure_every = 200;
   std::string trace_path;            // non-empty: write a Chrome/Perfetto trace
 
   // Reads RANK, WORLD_SIZE, MASTER_ADDR, MASTER_PORT (same names as

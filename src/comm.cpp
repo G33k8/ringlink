@@ -165,6 +165,11 @@ void dequantize_int8(float* dst, const uint8_t* src, size_t count) {
 
 bool CostModel::direct_wins(size_t chunk) const { return chunk * beta < 2 * alpha; }
 
+bool CostModel::direct_beats_slow_path(size_t n, int p, int slow, double slow_beta) const {
+  double extra_bytes = static_cast<double>(n) * (p - 2) / p;
+  return extra_bytes * std::max(beta, slow_beta) < 2 * (p - slow) * alpha;
+}
+
 Communicator::Communicator(const Options& opts, const CostModel* known)
     : t_(opts),
       algorithm_(opts.algorithm),
@@ -172,7 +177,10 @@ Communicator::Communicator(const Options& opts, const CostModel* known)
       compress_bf16_(opts.compress_bf16),
       compress_int8_(opts.compress_int8),
       error_feedback_(opts.error_feedback),
+      detect_slow_(opts.detect_slow_ranks && opts.slow_ranks.empty() && !opts.deterministic),
+      remeasure_every_(opts.remeasure_every),
       trace_path_(opts.trace_path) {
+  set_slow(opts.slow_ranks, std::vector<bool>(opts.slow_downlinks ? opts.slow_ranks.size() : 0, true));
   // Calibrate even when the algorithm is forced, so benchmarks can print
   // the model's prediction next to the measurement.
   if (opts.deterministic) {
@@ -215,6 +223,8 @@ int64_t Communicator::now_us() const {
 void Communicator::trace(const char* name, int64_t start_us) {
   if (!trace_path_.empty()) spans_.push_back({name, start_us, now_us() - start_us});
 }
+
+constexpr size_t kLinkProbeBytes = 1 << 20;  // what measure_links times
 
 // Measures alpha and beta by ping-pong between rank pairs (0,1), (2,3), ...
 // and gamma with a local reduction, then takes the max across ranks so
@@ -268,6 +278,141 @@ void Communicator::calibrate() {
   ring_reduce_scatter(reinterpret_cast<char*>(params), bounds, DataType::f64, ReduceOp::max, 0);
   ring_allgather(reinterpret_cast<char*>(params), bounds, 8, 0);
   model_ = {params[0], params[1], params[2]};
+  if (p < 3) return;
+  LinkTimes links = measure_links();
+  if (detect_slow_) detect_slow(links);
+  else set_slow_beta(links);
+  // The pairwise beta is the slowest pair's, which a slow rank inflates for
+  // everyone. The ring runs over the fast ranks, so beta is theirs.
+  // With detection off slow links still pace the ring and direct alike, so
+  // they are left out of beta there too.
+  std::vector<int> slow = slow_.empty() ? find_slow_ranks(links.first, links.second) : slow_;
+  double fast = slowest_fast_link(links.first, links.second, slow);
+  if (!slow.empty() && fast > 0) model_.beta = fast / kLinkProbeBytes;
+}
+
+// Times every link in both directions (M13). The pairwise ping-pong above
+// cannot say which side of a slow pair is slow, so here each rank sends a
+// tiny frame and then 1 MB straight after to a neighbour, which times the
+// gap between their arrivals: that one link alone. Two passes, to the
+// right and to the left. Within a pass ranks take turns by colour (even,
+// odd, and the last rank of an odd world) so that no rank sends and
+// receives at once. The receiver asks for each probe, so delays can only
+// add to its time, and the fastest of three counts: on a
+// link that drops packets the median often held a 200 ms TCP retransmission
+// timeout and read 4-7x too slow. The results are agreed by all-reduce
+// (max) like the model.
+Communicator::LinkTimes Communicator::measure_links() {
+  int p = world(), r = rank();
+  auto colour = [&](int x) { return p % 2 && x == p - 1 ? 2 : x % 2; };
+  const size_t big = kLinkProbeBytes;
+  std::vector<char> buf(big);
+  char tiny = 0;
+  std::vector<double> times(2 * p, 0.0);  // fwd then bwd
+  for (int dir : {1, -1}) {
+    int to = (r + dir + p) % p, from = (r - dir + p) % p;
+    std::vector<double> ts;
+    for (int rep = 0; rep < 3; ++rep) {
+      for (int c = 0; c < 3; ++c) {
+        // The receiver acknowledges, and the sender waits for it: otherwise
+        // the sender's data could still be queued on its own link when it
+        // goes on to measure a neighbour, and its delayed TCP ACKs would
+        // make that neighbour look slow (seen: a 2x slow rank 0 was blamed
+        // on rank 7).
+        if (colour(r) == c) {
+          t_.recv(to, 0, &tiny, 1);
+          t_.send(to, 0, &tiny, 1);
+          t_.send(to, 0, buf.data(), big);
+          t_.recv(to, 0, &tiny, 1);
+        } else if (colour(from) == c) {
+          t_.send(from, 0, &tiny, 1);  // ready: a clock started late would find data already here
+          t_.recv(from, 0, &tiny, 1);
+          auto start = std::chrono::steady_clock::now();
+          t_.recv(from, 0, buf.data(), big);
+          ts.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+          t_.send(from, 0, &tiny, 1);
+        }
+      }
+    }
+    times[(dir == 1 ? 0 : p) + from] = *std::min_element(ts.begin(), ts.end());
+  }
+  std::vector<size_t> bounds(p + 1);
+  for (int i = 0; i <= p; ++i) bounds[i] = 2 * static_cast<size_t>(i);
+  ring_reduce_scatter(reinterpret_cast<char*>(times.data()), bounds, DataType::f64, ReduceOp::max, 0);
+  ring_allgather(reinterpret_cast<char*>(times.data()), bounds, 8, 0);
+  return {std::vector<double>(times.begin(), times.begin() + p), std::vector<double>(times.begin() + p, times.end())};
+}
+
+std::vector<int> find_slow_ranks(const std::vector<double>& fwd, const std::vector<double>& bwd) {
+  int p = static_cast<int>(fwd.size());
+  if (p < 3) return {};
+  std::vector<double> score(p);
+  for (int r = 0; r < p; ++r) {
+    auto [up, down] = uplink_downlink(fwd, bwd, r);
+    score[r] = std::max(up, down);
+  }
+  std::vector<double> sorted = score;
+  std::nth_element(sorted.begin(), sorted.begin() + p / 2, sorted.end());
+  double median = sorted[p / 2];
+  // Uniform 1 Gbit/s links measure within 4% of each other; a link half as
+  // fast measures 1.98x the median (part of the 1 MB lands in socket
+  // buffers early), so the bar sits between them. The median is a fast
+  // rank's as long as fewer than half are slow.
+  std::vector<int> slow;
+  for (int r = 0; r < p; ++r)
+    if (score[r] >= 1.5 * median) slow.push_back(r);
+  return slow;
+}
+
+std::pair<double, double> uplink_downlink(const std::vector<double>& fwd, const std::vector<double>& bwd, int r) {
+  int p = static_cast<int>(fwd.size());
+  return {std::min(fwd[r], bwd[r]), std::min(fwd[(r + p - 1) % p], bwd[(r + 1) % p])};
+}
+
+double slowest_fast_link(const std::vector<double>& fwd, const std::vector<double>& bwd, const std::vector<int>& slow) {
+  int p = static_cast<int>(fwd.size());
+  auto is_slow = [&](int r) { return std::find(slow.begin(), slow.end(), r) != slow.end(); };
+  double t = 0;
+  for (int r = 0; r < p; ++r) {
+    int next = (r + 1) % p;  // fwd[r] and bwd[next] are this link's two directions
+    if (!is_slow(r) && !is_slow(next)) t = std::max({t, fwd[r], bwd[next]});
+  }
+  return t;
+}
+
+void Communicator::detect_slow(const LinkTimes& links) {
+  const auto& [fwd, bwd] = links;
+  std::vector<int> slow = find_slow_ranks(fwd, bwd);
+  std::vector<bool> down;
+  for (int s : slow) {
+    auto [up, dn] = uplink_downlink(fwd, bwd, s);
+    down.push_back(dn > up);
+  }
+  set_slow(slow, down);
+  set_slow_beta(links);
+}
+
+void Communicator::set_slow_beta(const LinkTimes& links) {
+  slow_beta_ = 0;
+  for (int s : slow_) {
+    auto [up, down] = uplink_downlink(links.first, links.second, s);
+    slow_beta_ = std::max(slow_beta_, std::max(up, down) / kLinkProbeBytes);
+  }
+}
+
+void Communicator::set_slow(std::vector<int> slow, std::vector<bool> down) {
+  // down lines up with sorted ranks: detection's are sorted already, and a
+  // user's list carries one flag for every rank.
+  std::sort(slow.begin(), slow.end());
+  slow_down_ = down.empty() ? std::vector<bool>(slow.size(), false) : down;
+  int p = world();
+  bool valid = slow.size() < static_cast<size_t>(p) && std::adjacent_find(slow.begin(), slow.end()) == slow.end();
+  for (int s : slow) valid = valid && s >= 0 && s < p;
+  if (!valid) throw Error("ringlink: slow ranks must be distinct ranks of this world, leaving at least one fast");
+  slow_ = std::move(slow);
+  fast_.clear();
+  for (int r = 0; r < p; ++r)
+    if (!std::binary_search(slow_.begin(), slow_.end(), r)) fast_.push_back(r);
 }
 
 // RINGLINK_ALGO applies to every collective: ring forces the bandwidth-
@@ -287,7 +432,15 @@ Algorithm Communicator::pick(size_t chunk) const {
   return model_.direct_wins(chunk) ? Algorithm::direct : Algorithm::ring;
 }
 
-Algorithm Communicator::choose(size_t bytes, DataType) const { return pick(bytes / world()); }
+Algorithm Communicator::choose(size_t bytes, DataType dt) const {
+  // Compressed all-reduces keep to the plain ring (see allreduce).
+  bool compressed = dt == DataType::f32 && (compress_bf16_ || compress_int8_);
+  if (algorithm_ == Algorithm::automatic && !slow_.empty() && world() >= 3 && !compressed) {
+    bool direct = model_.direct_beats_slow_path(bytes, world(), static_cast<int>(slow_.size()), slow_beta_);
+    return direct ? Algorithm::direct : Algorithm::ring;
+  }
+  return pick(bytes / world());
+}
 
 // Every frame of a collective carries (sequence number, operation, dtype),
 // and the receiver checks it. Two ranks that disagree on what they are
@@ -357,11 +510,18 @@ std::string Communicator::dump_history() const {
 // the world-1 steps every rank sends one chunk right and receives one from
 // the left, adding it to its own copy. Afterwards rank r's chunk r holds the
 // full reduction. Every link is busy every step.
+// The ring's members are every rank but `skip`; p and r below are the
+// ring's size and this rank's position in it.
+static int ring_position(const std::vector<int>* members, int rank) {
+  return members ? static_cast<int>(std::find(members->begin(), members->end(), rank) - members->begin()) : rank;
+}
+
 void Communicator::ring_reduce_scatter(char* buf, const std::vector<size_t>& bounds, DataType dt,
-                                       ReduceOp op, uint32_t tag) {
-  int p = world(), r = rank();
+                                       ReduceOp op, uint32_t tag, const std::vector<int>* members) {
+  int p = members ? static_cast<int>(members->size()) : world(), r = ring_position(members, rank());
   size_t es = dtype_size(dt);
-  int right = (r + 1) % p, left = (r + p - 1) % p;
+  auto at = [&](int pos) { return members ? (*members)[pos] : pos; };
+  int right = at((r + 1) % p), left = at((r + p - 1) % p);
   // Pipelining: each chunk moves in segments. While this rank adds segment
   // j, the kernel keeps sending what it queued and receiving segment j+1
   // into the socket buffer, so the link is not idle during the reduction,
@@ -397,9 +557,11 @@ void Communicator::ring_reduce_scatter(char* buf, const std::vector<size_t>& bou
 
 // Ring all-gather: rank r starts owning chunk r; finished chunks travel
 // right, landing directly in place, until every rank has all of them.
-void Communicator::ring_allgather(char* buf, const std::vector<size_t>& bounds, size_t es, uint32_t tag) {
-  int p = world(), r = rank();
-  int right = (r + 1) % p, left = (r + p - 1) % p;
+void Communicator::ring_allgather(char* buf, const std::vector<size_t>& bounds, size_t es, uint32_t tag,
+                                  const std::vector<int>* members) {
+  int p = members ? static_cast<int>(members->size()) : world(), r = ring_position(members, rank());
+  auto at = [&](int pos) { return members ? (*members)[pos] : pos; };
+  int right = at((r + 1) % p), left = at((r + p - 1) % p);
   for (int s = 0; s < p - 1; ++s) {
     int si = ((r - s) % p + p) % p;
     int ri = ((r - s - 1) % p + p) % p;
@@ -628,6 +790,21 @@ void Communicator::allreduce(void* data, size_t count, DataType dt, ReduceOp op)
       trace("rd", start);
       return;
     }
+    // Compression, when on, takes precedence: it cuts every link's bytes.
+    bool compressed = dt == DataType::f32 && (compress_bf16_ || (compress_int8_ && op == ReduceOp::sum));
+    // Links change (congestion, a degraded NIC), so detection re-runs every
+    // remeasure_every large all-reduces. Counted by call, so every rank
+    // re-measures at the same one.
+    if (detect_slow_ && p >= 3 && remeasure_every_ > 0 && ++large_allreduces_ % remeasure_every_ == 0) {
+      int64_t m0 = now_us();
+      detect_slow(measure_links());
+      trace("measure_links", m0);
+    }
+    if (!slow_.empty() && p >= 3 && !compressed) {
+      slow_allreduce(buf, count, dt, op, tag);
+      trace("slow", start);
+      return;
+    }
     // Counts need not divide evenly: chunk i is [count*i/p, count*(i+1)/p).
     std::vector<size_t> bounds(p + 1);
     for (int i = 0; i <= p; ++i) bounds[i] = count * i / p;
@@ -718,6 +895,96 @@ void Communicator::alltoall(const void* in, void* out, size_t count, DataType dt
       trace("sendrecv", start);
     }
   });
+}
+
+// All-reduce with slow ranks (M13). The ring sends 2(p-1)/p of the buffer
+// over every link, so one slow link paces everyone. Here each slow rank
+// sends its data once and receives the result once: the q fast ranks ring
+// among themselves, each first adding every slow rank's piece of the chunk
+// it will own (in rank order). Results go back two ways. A rank whose
+// uplink is slow gets each owner's finished piece, all at once. A rank
+// whose downlink is slow gets each whole segment from one fast rank (every
+// fast rank holds it after the ring), a different one per segment: one
+// flow instead of q, which overflowed the downlink (16 MB gained 5% and
+// 4 MB lost 23% with owners sending). One sender for everyone instead
+// costs that sender's uplink a whole segment: 16 MB with a slow uplink
+// went from 593 to 755 ms. With one fast rank the "ring" is a hub.
+//
+// Segments pipeline it. Fast ranks: add the slow pieces of segment k, ring
+// over segment k, then in one exchange send k's result (if it is their
+// turn) and receive the slow ranks' pieces of k+1. Slow ranks meanwhile upload segment k+1
+// while downloading k's result, so both directions of their links stay
+// busy. Each element is still summed once along one path: ranks agree to
+// the bit.
+void Communicator::slow_allreduce(char* buf, size_t count, DataType dt, ReduceOp op, uint32_t tag) {
+  int q = static_cast<int>(fast_.size());
+  size_t es = dtype_size(dt);
+  // At least 8 segments so the pipeline fills, each piece at most
+  // segment_bytes, but no segment smaller than what the fast ring's 2(q-1)
+  // latencies are worth in bytes, or latency would dominate. The model is
+  // agreed across ranks, so every rank cuts the same segments.
+  size_t latency_bytes = model_.beta > 0 ? static_cast<size_t>(2 * (q - 1) * model_.alpha / model_.beta) : 0;
+  size_t seg = std::max({static_cast<size_t>(q), latency_bytes / es,
+                         std::min(segment_bytes_ / es * q, (count + 7) / 8)});
+  size_t nseg = std::max<size_t>(1, (count + seg - 1) / seg);
+  // Piece j of segment k, j being a position among the fast ranks.
+  auto lo = [&](size_t k, int j) {
+    size_t a = k * seg, n = std::min(seg, count - std::min(count, a));
+    return a + n * j / q;
+  };
+  auto bytes = [&](size_t k, int j) { return (lo(k, j + 1) - lo(k, j)) * es; };
+  std::vector<Transport::Send> sends;
+  std::vector<Transport::Recv> recvs;
+  auto exchange = [&] {
+    int64_t start = now_us();
+    t_.exchange(sends.data(), sends.size(), recvs.data(), recvs.size());
+    trace("exchange", start);
+    sends.clear();
+    recvs.clear();
+  };
+  // Who sends segment k's result to the i-th slow rank.
+  auto result_sender = [&](size_t k, size_t i) { return fast_[(k + i) % q]; };
+  if (std::binary_search(slow_.begin(), slow_.end(), rank())) {
+    size_t mine = std::lower_bound(slow_.begin(), slow_.end(), rank()) - slow_.begin();
+    for (size_t k = 0; k <= nseg; ++k) {
+      for (int j = 0; j < q && k < nseg; ++j) sends.push_back({fast_[j], tag, buf + lo(k, j) * es, bytes(k, j)});
+      if (k > 0 && slow_down_[mine]) {
+        size_t a = lo(k - 1, 0);
+        recvs.push_back({result_sender(k - 1, mine), tag, buf + a * es, (lo(k - 1, q) - a) * es});
+      } else if (k > 0) {
+        for (int j = 0; j < q; ++j) recvs.push_back({fast_[j], tag, buf + lo(k - 1, j) * es, bytes(k - 1, j)});
+      }
+      exchange();
+    }
+    return;
+  }
+  int me = ring_position(&fast_, rank());
+  size_t piece = (seg / q + 1) * es;
+  std::vector<char> pieces(slow_.size() * piece);
+  auto post_recvs = [&](size_t k) {
+    for (size_t i = 0; i < slow_.size(); ++i) recvs.push_back({slow_[i], tag, pieces.data() + i * piece, bytes(k, me)});
+  };
+  auto add_pieces = [&](size_t k) {
+    for (size_t i = 0; i < slow_.size(); ++i)
+      reduce_into(buf + lo(k, me) * es, pieces.data() + i * piece, bytes(k, me) / es, dt, op);
+  };
+  post_recvs(0);
+  exchange();
+  add_pieces(0);
+  std::vector<size_t> bounds(q + 1);
+  for (size_t k = 0; k < nseg; ++k) {
+    for (int j = 0; j <= q; ++j) bounds[j] = lo(k, j);
+    ring_reduce_scatter(buf, bounds, dt, op, tag, &fast_);
+    ring_allgather(buf, bounds, es, tag, &fast_);
+    for (size_t i = 0; i < slow_.size(); ++i) {
+      if (!slow_down_[i]) sends.push_back({slow_[i], tag, buf + lo(k, me) * es, bytes(k, me)});
+      else if (result_sender(k, i) == rank())
+        sends.push_back({slow_[i], tag, buf + lo(k, 0) * es, (lo(k, q) - lo(k, 0)) * es});
+    }
+    if (k + 1 < nseg) post_recvs(k + 1);
+    exchange();
+    if (k + 1 < nseg) add_pieces(k + 1);
+  }
 }
 
 // Direct variants: every transfer of the collective is posted at once over
