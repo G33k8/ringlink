@@ -33,22 +33,30 @@ ENVS=()
 while IFS= read -r v; do ENVS+=(-e "$v"); done < <(env | grep '^RINGLINK_' || true)
 mkdir -p results
 
-# One degraded rank: SLOW_RANK=k with any of SLOW_RATE (its link rate),
-# SLOW_LOSS (packet loss on its sends), SLOW_CPUS (CPU quota, e.g. 0.25).
+# Degraded ranks: SLOW_RANK=k (or a list, 2,5) with any of SLOW_RATE (its
+# link rate), SLOW_DIR (out, the default: its sends; in: its receives,
+# policed; both), SLOW_LOSS (packet loss on its sends), SLOW_CPUS (CPU
+# quota, e.g. 0.25).
 # RTO_MIN (e.g. 5ms) lowers TCP's minimum retransmission timeout on every
 # rank (Linux default 200 ms). DOCKER_ARGS adds raw docker run options,
 # e.g. "--sysctl net.ipv4.tcp_slow_start_after_idle=0".
 for r in $(seq $((N - 1)) -1 0); do
-  R_RATE=$RATE; R_LOSS=0%; R_CPU=()
-  if [ "${SLOW_RANK:-x}" = "$r" ]; then
-    R_RATE=${SLOW_RATE:-$RATE}; R_LOSS=${SLOW_LOSS:-0%}
+  R_RATE=$RATE; R_LOSS=0%; R_CPU=(); R_IN=
+  if [[ ",${SLOW_RANK:-}," == *",$r,"* ]]; then
+    case ${SLOW_DIR:-out} in
+      out) R_RATE=${SLOW_RATE:-$RATE} ;;
+      in) R_IN=${SLOW_RATE:-$RATE} ;;
+      both) R_RATE=${SLOW_RATE:-$RATE}; R_IN=${SLOW_RATE:-$RATE} ;;
+      *) echo "SLOW_DIR must be out, in or both" >&2; exit 2 ;;
+    esac
+    R_LOSS=${SLOW_LOSS:-0%}
     [ -n "${SLOW_CPUS:-}" ] && R_CPU=(--cpus "$SLOW_CPUS")
   fi
   docker run -d --name "rank$r" --hostname "rank$r" --network "$NET" \
     --cap-add NET_ADMIN --cpuset-cpus "$(( (r * CPR) % CORES ))-$(( (r * CPR) % CORES + CPR - 1 ))" -v "$PWD/results:/ringlink/results" \
     -e RANK="$r" -e WORLD_SIZE="$N" -e MASTER_ADDR=rank0 -e MASTER_PORT=29500 "${ENVS[@]}" \
     "${R_CPU[@]}" -e RTO_MIN="${RTO_MIN:-}" ${DOCKER_ARGS:-} \
-    "$IMAGE" sh -c "scripts/shape.sh $R_RATE $DELAY $R_LOSS && $*" >/dev/null
+    "$IMAGE" sh -c "scripts/shape.sh $R_RATE $DELAY $R_LOSS $R_IN && $*" >/dev/null
 done
 
 for r in $(seq 1 $((N - 1))); do

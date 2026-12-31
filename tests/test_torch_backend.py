@@ -5,6 +5,7 @@ two, so recursive doubling's fold path runs too).
 Run: python tests/test_torch_backend.py   (exits non-zero on failure)
 """
 import os
+import random
 import socket
 import sys
 
@@ -19,9 +20,16 @@ WORLD = 3
 
 
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    # Below the kernel's ephemeral range, so no listener or outgoing
+    # connection can take it between this check and the test's bind.
+    while True:
+        port = random.randint(20000, 32000)
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                pass
 
 
 def collectives(rank, world, port):

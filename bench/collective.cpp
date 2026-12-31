@@ -11,12 +11,16 @@
 //
 // Usage: ringlink_collective [op] [max_bytes] [csv_path]
 //   op: allreduce (default) | allgather | reduce_scatter | alltoall | broadcast
+//       | timeline: ITERS (default 60) all-reduces of max_bytes, one line
+//         each with its time and the slow ranks in use (to watch
+//         re-measurement follow a link that changes mid-run)
 #include <sys/resource.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -39,11 +43,33 @@ int main(int argc, char** argv) {
 
   if (c.rank() == 0) {
     const CostModel& m = c.model();
-    std::printf("# %s, %d ranks; model alpha=%.1fus beta=%.3fns/B gamma=%.3fns/B\n", op.c_str(), p,
-                m.alpha * 1e6, m.beta * 1e9, m.gamma * 1e9);
-    std::printf("%12s %10s %10s %10s %10s %10s %10s %6s %12s\n", "bytes", "median_us", "p5_us", "p95_us",
-                "p99_us", "algbw_GBs", "busbw_GBs", "algo", "predicted_us");
+    std::string slow;
+    for (int s : c.slow_ranks()) slow += (slow.empty() ? "" : ",") + std::to_string(s);
+    std::printf("# %s, %d ranks; model alpha=%.1fus beta=%.3fns/B gamma=%.3fns/B; slow ranks [%s] beta=%.3fns/B\n", op.c_str(), p,
+                m.alpha * 1e6, m.beta * 1e9, m.gamma * 1e9, slow.c_str(), c.slow_beta() * 1e9);
+    std::printf("%12s %10s %10s %10s %10s %10s %10s %6s %12s %10s\n", "bytes", "median_us", "p5_us", "p95_us",
+                "p99_us", "algbw_GBs", "busbw_GBs", "algo", "predicted_us", "mean_us");
     if (csv) std::fprintf(csv, "op,ranks,bytes,median_us,p5_us,p95_us,algbw_GBs,busbw_GBs,algo,predicted_us\n");
+  }
+
+  if (op == "timeline") {
+    std::vector<float> data(max_bytes / 4);
+    int iters = static_cast<int>(std::strtol(std::getenv("ITERS") ? std::getenv("ITERS") : "60", nullptr, 10));
+    auto t0 = Clock::now();
+    for (int i = 0; i < iters; ++i) {
+      c.barrier();
+      auto start = Clock::now();
+      c.allreduce(data.data(), data.size(), DataType::f32, ReduceOp::sum);
+      double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+      if (c.rank() == 0) {
+        std::string slow;
+        for (int s : c.slow_ranks()) slow += (slow.empty() ? "" : ",") + std::to_string(s);
+        std::printf("t=%6.1fs call %3d %8.1f ms slow [%s]\n",
+                    std::chrono::duration<double>(start - t0).count(), i, ms, slow.c_str());
+        std::fflush(stdout);
+      }
+    }
+    return 0;
   }
 
   for (size_t nominal = 1024; nominal <= max_bytes; nominal *= 4) {
@@ -76,8 +102,9 @@ int main(int argc, char** argv) {
       Algorithm a = ar ? c.choose(bytes) : Algorithm::automatic;
       double pred = a == Algorithm::ring ? c.model().ring(bytes, p) * 1e6
                     : a == Algorithm::recursive_doubling ? c.model().recursive_doubling(bytes, p) * 1e6 : 0;
-      std::printf("%12zu %10.1f %10.1f %10.1f %10.1f %10.4f %10.4f %6s %12.1f\n", bytes, med, pct(0.05),
-                  pct(0.95), pct(0.99), algbw, busbw, to_string(a), pred);
+      std::printf("%12zu %10.1f %10.1f %10.1f %10.1f %10.4f %10.4f %6s %12.1f %10.1f\n", bytes, med, pct(0.05),
+                  pct(0.95), pct(0.99), algbw, busbw, to_string(a), pred,
+                  std::accumulate(times.begin(), times.end(), 0.0) / times.size());
       if (csv) {
         std::fprintf(csv, "%s,%d,%zu,%.1f,%.1f,%.1f,%.5f,%.5f,%s,%.1f\n", op.c_str(), p, bytes, med,
                      pct(0.05), pct(0.95), algbw, busbw, to_string(a), pred);

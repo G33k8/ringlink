@@ -602,3 +602,117 @@ TEST(CostModel, DirectWinsWhileAChunkTakesUnderTwoLatencies) {
   EXPECT_TRUE(m.direct_wins(8 << 10));    // 66 us to send: direct
   EXPECT_FALSE(m.direct_wins(32 << 10));  // 262 us: ring
 }
+
+// With slow ranks the alternative to direct is slow_allreduce, whose
+// crossover depends on the slow link. Winners as measured on 8 ranks.
+TEST(CostModel, DirectVersusRoutingAroundFollowsTheSlowLink) {
+  CostModel m{115e-6, 8.15e-9, 5e-11};
+  EXPECT_TRUE(m.direct_beats_slow_path(64 << 10, 8, 1, 16e-9));   // 2x slower: 1.64 vs 1.86 ms
+  EXPECT_TRUE(m.direct_beats_slow_path(64 << 10, 8, 1, 29e-9));   // 4x: 3.06 vs 3.14 ms
+  EXPECT_FALSE(m.direct_beats_slow_path(64 << 10, 8, 1, 61e-9));  // 8x: 6.41 vs 4.36 ms
+  EXPECT_TRUE(m.direct_beats_slow_path(16 << 10, 8, 1, 61e-9));   // 0.69 vs 1.80 ms
+  EXPECT_FALSE(m.direct_beats_slow_path(256 << 10, 8, 1, 29e-9)); // 14.4 vs 9.5 ms
+}
+
+// M13: with slow ranks the fast ranks ring among themselves and each slow
+// rank sends its data once and receives the result once. Small segments
+// force many pipeline stages; every rank must get the reference answer and
+// floats must agree to the bit. Sets include two slow ranks and a single
+// fast rank (the ring degenerates to a hub).
+TEST(SlowRank, AllreduceMatchesReferenceAndRanksAgree) {
+  const std::vector<std::pair<int, std::vector<int>>> cases = {
+      {3, {0}}, {3, {2}}, {3, {0, 2}}, {4, {1}}, {5, {1, 3}}, {5, {4}}, {8, {3}}, {8, {7, 0}}, {8, {2, 3, 4}}};  // {7, 0}: unsorted, as a user may write it
+  for (bool down : {false, true})
+  for (const auto& [world, slow] : cases) {
+    uint16_t port = free_port();
+    std::vector<std::vector<float>> floats(world);
+    rethrow_first(run_world(world, [&, world = world, slow = slow](int r) {
+      Options o = options(r, world, port, 10000, Algorithm::ring);
+      o.slow_ranks = slow;
+      o.slow_downlinks = down;  // results as whole segments from one rank
+      o.segment_bytes = 64;
+      CostModel tiny_latency{1e-9, 1e-6, 0};  // so segments stay small
+      Communicator c(o, &tiny_latency);
+      for (ReduceOp op : {ReduceOp::sum, ReduceOp::max, ReduceOp::min})
+        for (size_t n : {size_t{0}, size_t{1}, static_cast<size_t>(world - 2), size_t{1000}, size_t{10'007}}) {
+          std::vector<int32_t> data(n);
+          for (size_t i = 0; i < n; ++i) data[i] = value<int32_t>(r, i);
+          c.allreduce(data.data(), n, DataType::i32, op);
+          for (size_t i = 0; i < n; ++i)
+            ASSERT_EQ(data[i], reduce_ref<int32_t>(world, i, op)) << "world=" << world << " n=" << n << " down=" << down;
+        }
+      std::mt19937 gen(r);
+      std::uniform_real_distribution<float> u(-1, 1);
+      floats[r].resize(5000);
+      for (float& x : floats[r]) x = u(gen);
+      c.allreduce(floats[r].data(), floats[r].size(), DataType::f32, ReduceOp::sum);
+    }));
+    for (int r = 1; r < world; ++r) ASSERT_EQ(floats[r], floats[0]) << "world=" << world << " down=" << down;
+  }
+}
+
+TEST(SlowRank, InvalidSetsAreRejected) {
+  for (std::vector<int> bad : {std::vector<int>{3}, {-1}, {0, 0}, {0, 1, 2}}) {
+    uint16_t port = free_port();
+    auto errors = run_world(3, [&](int r) {
+      Options o = options(r, 3, port);
+      o.slow_ranks = bad;
+      Communicator c(o);
+    });
+    for (auto& e : errors) EXPECT_TRUE(e) << "accepted a bad slow set";
+  }
+}
+
+// fwd[r]: r's link to r+1, bwd[r]: r's link to r-1 (seconds, as measured
+// by the receiver). Each link is as slow as its sender's uplink or its
+// receiver's downlink, whichever is slower.
+TEST(SlowRank, DetectionAttributesEachSlowLinkToTheRightRank) {
+  auto links = [](int p, std::vector<double> up, std::vector<double> down) {
+    std::vector<double> fwd(p), bwd(p);
+    for (int r = 0; r < p; ++r) {
+      fwd[r] = std::max(up[r], down[(r + 1) % p]);
+      bwd[r] = std::max(up[r], down[(r + p - 1) % p]);
+    }
+    return std::make_pair(fwd, bwd);
+  };
+  std::vector<double> fast(8, 8.5);
+  auto up3 = fast; up3[3] = 33;                       // slow sends
+  auto [f1, b1] = links(8, up3, fast);
+  EXPECT_EQ(find_slow_ranks(f1, b1), std::vector<int>{3});
+  auto down5 = fast; down5[5] = 33;                   // slow receives: not its neighbours
+  auto [f2, b2] = links(8, fast, down5);
+  EXPECT_EQ(find_slow_ranks(f2, b2), std::vector<int>{5});
+  auto up0 = fast; up0[0] = 17; auto down6 = fast; down6[6] = 30;  // two at once
+  auto [f3, b3] = links(8, up0, down6);
+  EXPECT_EQ(find_slow_ranks(f3, b3), (std::vector<int>{0, 6}));
+  auto [f4, b4] = links(5, {8, 9, 7, 11, 8}, {8, 8, 9, 8, 7});  // jitter only
+  EXPECT_TRUE(find_slow_ranks(f4, b4).empty());
+  EXPECT_TRUE(find_slow_ranks({8, 30}, {8, 30}).empty());       // two ranks: nothing to route around
+
+  // The model's beta comes from the links that avoid slow ranks.
+  EXPECT_EQ(slowest_fast_link(f1, b1, {3}), 8.5);
+  EXPECT_EQ(slowest_fast_link(f2, b2, {5}), 8.5);
+  EXPECT_EQ(slowest_fast_link(f3, b3, {0, 6}), 8.5);
+  EXPECT_EQ(slowest_fast_link({8, 9, 7}, {8, 8, 30}, {}), 30);  // nobody slow: the slowest link
+  EXPECT_EQ(slowest_fast_link({30, 30, 30, 30}, {30, 30, 30, 30}, {0, 2}), 0);  // no fast ranks adjacent
+}
+
+// Re-measuring mid-run is a collective of its own: every rank must run it
+// at the same call. Loopback timings are noise, so this also exercises
+// whatever slow sets the noise produces.
+TEST(SlowRank, RemeasuringMidRunKeepsRanksInStep) {
+  uint16_t port = free_port();
+  rethrow_first(run_world(4, [&](int r) {
+    Options o = options(r, 4, port, 10000, Algorithm::ring);
+    o.detect_slow_ranks = true;
+    o.remeasure_every = 2;
+    Communicator c(o);
+    for (int call = 0; call < 7; ++call) {
+      size_t n = 4000 + call * 1000;
+      std::vector<int32_t> data(n);
+      for (size_t i = 0; i < n; ++i) data[i] = value<int32_t>(r, i);
+      c.allreduce(data.data(), n, DataType::i32, ReduceOp::sum);
+      for (size_t i = 0; i < n; ++i) ASSERT_EQ(data[i], reduce_ref<int32_t>(4, i, ReduceOp::sum));
+    }
+  }));
+}
