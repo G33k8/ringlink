@@ -56,8 +56,8 @@ allocation. Integers are native-endian: the cluster is assumed homogeneous
    lengths encode counts, so a violation fails at the first exchanged
    frame with both sides named.
 2. **Every rank makes the same algorithmic choices.** The algorithm for a
-   call depends only on (bytes, world size, cost model), and the cost model
-   is agreed across ranks by an all-reduce (max) at startup. Stream
+   call depends only on (bytes, world size, cost model, slow ranks and
+   their β), all agreed across ranks by an all-reduce (max). Stream
    assignment depends only on the call count. Nothing depends on timing or
    memory addresses, which differ between ranks.
 3. **Ranks agree to the bit.** Each ring chunk is summed once along one
@@ -105,9 +105,14 @@ allocation. Integers are native-endian: the cluster is assumed homogeneous
 - **The kernel is the ceiling at high bandwidth.** At an emulated
   10 Gbit/s, 96% of CPU time is kernel TCP copying; user-space changes
   cannot fix that, only more cores, more connections or fewer bytes.
-- **A single slow link paces the whole ring.** A slow-rank-aware
-  algorithm could roughly halve the damage (the slow rank must only send
-  its own share once); not built.
+- **Slow links.** Ranks with slow uplinks or downlinks are found at
+  startup and every 200 large all-reduces and routed around (1.2–1.7×
+  faster). A link is caught at the next re-measure, not at once; and
+  routing around a rank whose link is not slow costs 5–40%.
+  At 64 KB with a 4× slower policed downlink, direct has the better
+  median but the worse p95 (6.6 vs 2.2 ms); means are equal. A link that drops
+  so much that every 1 MB probe hits a retransmission timeout reads too
+  slow, and small messages are then routed around it needlessly.
 - **Collectives issued from callbacks** (PowerSGD with several buckets)
   are ordered by logical id only in `RINGLINK_ORDER=negotiate` mode, which
   gives up stream parallelism. A callback that PyTorch runs inline (its
