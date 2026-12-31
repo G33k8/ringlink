@@ -34,6 +34,11 @@ Measured on an emulated 8-node cluster (Docker, 1 Gbit/s links shaped with
   backpropagation; **+57%** with PowerSGD compression; built-in bf16
   compression trains **17% faster than Gloo with PyTorch's fp16 hook**;
   int8 with error feedback trains 36% faster than uncompressed.
+- **Slow links no longer pace the job**: ringlink finds nodes with slow
+  uplinks or downlinks, re-checks as links change, and sends those nodes'
+  data over them only once each way: 1.7× faster all-reduce with one or
+  two 4× slower links, 1.5× with a 2× slower one; DDP training 31% faster
+  (38% over Gloo).
 - **≤46 ms** for every surviving node to detect a crashed one.
 - Bugs found and fixed along the way: a deadlock with PowerSGD and
   signed-overflow UB caught by UBSan (both now covered by tests), and a
@@ -60,6 +65,7 @@ all-reduce). Design and invariants: [`DESIGN.md`](DESIGN.md).
 | M10 | Elastic membership: keep training when a node dies; DiLoCo and FedAvg over an emulated WAN | done |
 | M11 | int8 all-reduce, quantized once per owner, with error feedback | done |
 | M12 | Latency-optimal all-gather, reduce-scatter and all-to-all; FSDP and mixture-of-experts | done |
+| M13 | All-reduce that finds slow links and routes around them | done |
 
 ## Architecture (M1)
 
@@ -1033,6 +1039,174 @@ bandwidth-bound and the ring is chosen.
 | Add an all-at-once (direct) variant | Only the textbook single-port algorithms | They assume one transfer at a time; a full TCP mesh can overlap all of them | Direct fastest for every collective at small sizes |
 | `auto` chooses direct vs ring by a measured rule | Keep choosing by the α-β model | The model predicted Bruck/halving win everywhere; measurements disagreed | rd fastest in 1 of 32 measured cases, by 1% |
 | Keep Bruck, halving, recursive doubling behind `RINGLINK_ALGO=rd` | Delete them | They are the standard baselines, and the finding needs them to be reproducible | Table above |
+
+## Slow links (M13)
+
+The ring is bandwidth-optimal only if every link is equally fast. Each
+rank sends 2(p-1)/p of the buffer over its link, so the slowest link sets
+the pace for everyone: one node on a 250 Mbit/s link in a 1 Gbit/s cluster
+made a 16 MB all-reduce take 1.00 s instead of 0.27 s (Gloo: also 1.00 s).
+
+A slow rank cannot avoid sending its own data once and receiving the
+result once, but it need not do more. ringlink finds the slow ranks
+itself (below), or takes them from `RINGLINK_SLOW_RANK=3` or `=2,5`:
+
+```
+ slow rank ──piece j of segment k──▶ fast rank j        (its own data, once)
+ fast ranks: add the slow pieces, ring all-reduce over segment k among themselves
+ fast ranks ──segment k's result──▶ slow rank           (the result, once)
+```
+
+- The fast ranks run the ordinary ring among themselves (the ring
+  functions take a member list). Before reducing a segment, the rank that
+  will own piece j adds every slow rank's copy of piece j into its own, in
+  rank order, so every element is still summed once along one path: ranks
+  agree to the bit. Any number of slow ranks works, down to one fast rank
+  acting as a hub.
+- A slow link carries n bytes each way instead of 1.75n, and both
+  directions are busy at once: the buffer is cut into segments, and a slow
+  rank uploads segment k+1 in the same `exchange` as it downloads segment
+  k's result.
+- Segments: at least 8 so the pipeline fills, but none smaller than
+  2(q-1)·α/β bytes (q fast ranks), what the fast ring's latency is worth;
+  otherwise a 256 KB all-reduce paid 8 rings' worth of latency and got 3×
+  slower.
+- **How results go back depends on which side is slow.** A rank whose
+  uplink is slow gets each owner's finished piece, all at once. A rank
+  whose downlink is slow gets each whole segment from a single fast rank
+  (all of them hold it after the ring), rotating per segment: q
+  simultaneous flows overflowed the slow downlink (16 MB gained only 5%,
+  4 MB lost 23%). Using one sender for everyone instead made the slow
+  *uplink* case worse (16 MB: 593 → 755 ms), because that sender's own
+  uplink carries a whole extra segment.
+
+**Finding slow ranks.** Calibration's ping-pong runs in pairs, so a slow
+pair cannot say which side is slow. A second measurement times each link
+alone: a rank sends a 1-byte frame and then 1 MB straight after to a
+neighbour, which times the gap between their arrivals. Two passes, to the
+right and to the left, so every rank has two outgoing and two incoming
+links measured. A link is as slow as its sender's uplink or its receiver's
+downlink, so a rank's uplink is the *faster* of its two sends and its
+downlink the faster of its two receives: a slow neighbour spoils only one
+of each. Ranks whose slower side is at least 1.5× the median are slow.
+
+- Ranks take turns (even, odd, and the last rank of an odd world) so none
+  sends and receives at once, and each receiver acknowledges before its
+  sender moves on. Without the acknowledgement a slow rank 0 was blamed on
+  rank 7: rank 0's 1 MB was still queued on its own link while it timed
+  rank 7, and its TCP ACKs waited behind it.
+- Uniform links measure within 4% of each other; a half-speed link reads
+  1.98× (part of the 1 MB lands in socket buffers early), hence 1.5×.
+- **Links change**, so detection re-runs every `RINGLINK_REMEASURE_EVERY`
+  large all-reduces (default 200; counted by call, so every rank
+  re-measures at the same one). A re-measure takes 0.1–0.25 s: about 0.2%
+  of a run at the default. `RINGLINK_SLOW_RANK=none` turns detection off.
+
+| Cluster (8 ranks unless noted, 1 Gbit/s, 100 µs) | Detected |
+| --- | --- |
+| uniform (10 runs) | none |
+| rank 3, 6 or 7 uplink at 250 Mbit/s | 3, 6, 7 |
+| 5 ranks, rank 4 or rank 0 uplink at 250 Mbit/s | 4, 0 |
+| rank 0 uplink at 500 Mbit/s (2×) | 0 |
+| ranks 2 and 5 uplinks at 250 Mbit/s | 2, 5 |
+| rank 5 downlink at 250 Mbit/s (policed) | 5, as a downlink |
+| rank 3 both directions at 250 Mbit/s | 3 |
+| rank 7 uplink at 700 Mbit/s (reads 1.2×) | none |
+
+(Slow uplinks are shaped with `tc tbf`; a slow downlink is policed, i.e.
+packets above the rate are dropped, because shaping incoming traffic needs
+the host's `ifb` kernel module: `SLOW_RANK=5 SLOW_DIR=in scripts/cluster.sh
+...`.)
+
+16 MB all-reduce, median, detection off → on:
+
+| Slow link(s) | Ring | Routed around | |
+| --- | ---: | ---: | --- |
+| rank 3 uplink, 4× slower | 1000 ms | 592 ms | **1.69×** |
+| rank 0 uplink, 2× slower | 499 ms | 340 ms | 1.47× |
+| ranks 2 and 5 uplinks, 4× slower | 1001 ms | 588 ms | 1.70× |
+| rank 5 downlink, 4× slower (policed) | 1891 ms | 1554 ms | 1.22× (1 MB: 1.8×) |
+
+The single-rank bound is n·β_slow = 537 ms at 16 MB; the pipeline gets
+within 10% of it. Under policing the slow downlink drops packets and TCP
+backs off, which caps what any schedule can win at large sizes.
+**DDP training** on CIFAR-10 with rank 3's uplink 4× slower (8 ranks × 2
+cores, 8.6 MB of gradients): 425 images/s on the ring, **556 routed
+around** (+31%), 403 on Gloo.
+
+**A link that slows mid-run** (`ringlink_collective timeline`, re-measuring
+every 10 calls; rank 3's uplink cut to 250 Mbit/s at 15 s, restored at
+35 s):
+
+```
+t= 14.8s call  48   290 ms  slow []
+t= 15.6s call  50   785 ms  slow []     ← link slowed; ring paced by it
+t= 25.5s call  60   597 ms  slow [3]    ← next re-measure found it
+t= 35.2s call  76   423 ms  slow [3]    ← link restored
+t= 36.6s call  80   272 ms  slow []     ← next re-measure cleared it
+```
+
+**Direct or routed around?** The pairwise ping-pong's β is the slowest
+pair's, so one slow link used to inflate it for everyone (17–37 ns/B
+instead of 8), and small all-reduces could pick the wrong algorithm. With
+slow ranks, β now comes from the links between fast ranks (8.1–8.5 ns/B
+in every setup below), and the slow link's own β decides when to route
+around it. Direct sends 2(p-1)/p·n bytes over the slow link; routing
+around sends n but pays 2q latencies for q fast ranks, so direct wins
+while (p-2)/p · n · β_slow < 2q · α. All-reduce medians, each algorithm
+forced, and what auto picks:
+
+| Slow link(s) | 64 KB direct / around | auto | 256 KB direct / around | auto |
+| --- | ---: | --- | ---: | --- |
+| rank 3 uplink, 2× slower | 1.64 / 1.86 ms | direct | 7.33 / 7.67 ms | around |
+| rank 3 uplink, 4× slower | 3.06 / 3.14 ms | either (a tie) | 14.4 / 9.5 ms | around |
+| rank 3 uplink, 8× slower | 6.41 / 4.36 ms | around | 29.6 / 17.5 ms | around |
+| ranks 2 and 5 uplinks, 4× slower | 3.34 / 2.86 ms | around | 14.7 / 9.7 ms | around |
+| rank 5 downlink, 4× slower (policed) | 1.56 / 2.12 ms | direct | 15.0 / 7.0 ms | around |
+
+At 16 KB and below direct is 2.6–5× faster everywhere, and auto picks it.
+(Forced runs start on cold connections; auto's own 256 KB run with the 2×
+slower link takes 6.5 ms, so routing around is right there too.)
+
+- **With detection off** β still leaves slow links out: ring and direct
+  send the same bytes over them, so the uniform-cluster crossover holds
+  (8× slower uplink, 64 KB: direct 6.4 ms, ring 6.8 ms).
+- **The policed downlink has a tail.** At 64 KB with a 4× slower downlink
+  direct's median is better but its p95 is 6.6 ms against 2.2 ms routed
+  around: it outruns the policer until packets drop. Means are equal
+  (3.2–5.3 ms either way). Counting direct's bytes twice for downlinks
+  fixed the p95 but made the median 40% worse for no gain in the mean, so
+  it was dropped.
+- **Each link is timed three times and the fastest counts.** The receiver
+  asks for each probe first; when it did not, it sometimes started its
+  clock with data already waiting, read a link as twice too fast, and
+  the fastest of three then blamed a healthy rank. On the
+  policed downlink the median often held a 200 ms TCP retransmission
+  timeout and read up to 7× too slow, which sent 16 KB around an 8×
+  slower downlink (1.8 ms instead of 0.5 ms). That still happens when
+  every probe of the link stalls (2 of 8 runs there). In 53 runs over 10
+  setups no rank was wrongly flagged or missed.
+- **Reduce-scatter has no slow path** (a slow rank must send its
+  (p-1)/p·n bytes either way). At 64 KB with a 4× slower uplink the ring
+  is 14% faster than direct, but only because of the emulator's 32 KB
+  token bucket: with `BURST=8kb` direct is 7% faster, as it is at 2× and
+  8× slower.
+
+**If no link is slow**, routing around a rank costs 40% at 256 KB, 21% at
+1 MB and 5–10% at 4–16 MB (the extra hop and the segment rings' latency),
+which is why the 1.5× bar sits well above the 4% jitter. Small messages
+use the direct algorithm and are not affected; compression, when on, takes
+precedence (it cuts every link's bytes).
+
+| Decision | Alternatives | Why | Evidence |
+| --- | --- | --- | --- |
+| Slow ranks send their data once to the pieces' owners | Keep them in the ring; a tree with slow ranks as leaves | They cannot move fewer bytes than their own data and the result | 1.69× at 16 MB, within 10% of n·β_slow |
+| Pipeline in segments, ≥8 of them, with a latency floor | One segment; fixed segment size | One segment serialises upload, ring and download (1 MB: 51 ms vs 36 ms); tiny segments pay a ring's latency each (256 KB: 3× slower on uniform links) | Measured both |
+| Time each link one-way in both directions; a rank's side is the faster of its two links | Reuse the pairwise ping-pong; one direction only | Ping-pong cannot attribute a slow pair to one side; one direction blames a slow downlink on the neighbour that sends to it | Every slow link ≥2× found, either side; no false positive in 10 uniform runs |
+| Acknowledge each measurement | Fire and forget | A sender whose data is still queued delays its ACKs to the rank it measures next | Slow rank 0 was blamed on rank 7 |
+| Threshold 1.5× the median | 2× | A half-speed link reads 1.98×; uniform links vary 4% | 2× missed rank 0 at 500 Mbit/s, which gains 1.47× when caught |
+| Results to a slow downlink from one rotating sender, to a slow uplink from every owner | The same for both | q flows overflow a slow downlink; one sender's uplink becomes the bottleneck otherwise | Downlink: 5% → 22% gain; uplink: 755 → 593 ms |
+| Re-measure by call count | By wall-clock time | Clocks differ between ranks; call counts do not, and every rank must measure at the same call | Timeline above |
 
 ## Build and test
 
